@@ -82,6 +82,13 @@
             </button>
           </div>
 
+          <div id="direct-access-error" class="alert alert-danger hidden" role="alert">
+            <div id="direct-access-error-message"></div>
+            <button type="button" id="direct-access-retry" class="btn btn-outline btn-sm" style="margin-top:10px;">
+              Coba Lagi
+            </button>
+          </div>
+
           <form id="magic-link-form" class="auth-form hidden" autocomplete="on">
             <h2 class="auth-form-title">Masuk dengan tautan email</h2>
             <p class="auth-form-sub">
@@ -230,6 +237,9 @@
               <div id="sidebar-user-name" class="user-name">Pengguna</div>
               <div id="sidebar-user-role" class="user-role">Kasir</div>
             </div>
+            <button type="button" id="btn-device-rename-desktop" class="btn-icon hidden" aria-label="Ubah nama perangkat" title="Ubah nama perangkat">
+              ...
+            </button>
             <button type="button" id="btn-logout-desktop" class="btn-icon danger" title="Keluar">
               Keluar
             </button>
@@ -270,6 +280,9 @@
         <div id="drawer-branch-box" class="branch-box"></div>
         <nav id="drawer-nav" class="sidebar-nav"></nav>
         <div class="drawer-footer">
+          <button type="button" id="btn-device-rename-mobile" class="btn btn-outline btn-sm btn-block hidden">
+            Ubah nama perangkat
+          </button>
           <button type="button" id="drawer-pwa-install" class="btn btn-outline btn-sm btn-block hidden">
             Instal Aplikasi (PWA)
           </button>

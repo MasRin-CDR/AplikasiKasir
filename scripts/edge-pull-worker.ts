@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { and, eq, gt } from 'drizzle-orm';
 import { db, pool } from '../src/db/index.ts';
+import { resolveEdgeDeploymentIds } from '../src/lib/edgeDeployment.ts';
 import {
   branches,
   businessSettings,
@@ -22,8 +23,6 @@ import {
 const cloudEndpoint = process.env.CLOUD_SYNC_ENDPOINT?.trim()?.replace(/\/$/, '');
 const secret = process.env.EDGE_SYNC_SECRET?.trim() || '';
 const nodeId = (process.env.EDGE_NODE_ID || '').trim().toLowerCase();
-const businessId = Number(process.env.EDGE_BUSINESS_ID);
-const branchId = Number(process.env.EDGE_BRANCH_ID);
 const stream = 'master';
 const intervalMs = Number(process.env.EDGE_PULL_INTERVAL_MS || 5000);
 const snapshotEntities = [
@@ -41,11 +40,11 @@ const snapshotEntities = [
 ];
 
 if (!cloudEndpoint || !secret || !/^[a-z0-9][a-z0-9_-]{2,63}$/.test(nodeId) ||
-  !Number.isInteger(businessId) || businessId <= 0 ||
-  !Number.isInteger(branchId) || branchId <= 0 ||
   !Number.isInteger(intervalMs) || intervalMs < 250) {
-  throw new Error('EDGE_NODE_ID, EDGE_BUSINESS_ID, EDGE_BRANCH_ID, CLOUD_SYNC_ENDPOINT, EDGE_SYNC_SECRET and EDGE_PULL_INTERVAL_MS must be valid.');
+  throw new Error('EDGE_NODE_ID, CLOUD_SYNC_ENDPOINT, EDGE_SYNC_SECRET and EDGE_PULL_INTERVAL_MS must be valid.');
 }
+
+const { businessId, branchId } = await resolveEdgeDeploymentIds();
 
 type CloudEvent = {
   eventId: string;

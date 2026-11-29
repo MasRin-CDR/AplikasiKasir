@@ -26,6 +26,7 @@ export const businesses = pgTable('businesses', {
 // 2. Branches (Multi-branch / warehouse readiness)
 export const branches = pgTable('branches', {
   id: serial('id').primaryKey(),
+  publicId: uuid('public_id').notNull().defaultRandom(),
   businessId: integer('business_id')
     .references(() => businesses.id)
     .notNull()
@@ -37,7 +38,7 @@ export const branches = pgTable('branches', {
   isMain: boolean('is_main').notNull().default(true),
   isActive: boolean('is_active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (t) => [uniqueIndex('branches_public_id_unique_idx').on(t.publicId)]);
 
 // 2. Roles
 export const roles = pgTable('roles', {
@@ -292,6 +293,9 @@ export const sales = pgTable('sales', {
     .notNull(),
   cashierId: integer('cashier_id').references(() => users.id),
   cashierName: text('cashier_name').notNull().default('Kasir'),
+  deviceId: uuid('device_id'),
+  deviceName: text('device_name').notNull().default('Perangkat tidak diketahui'),
+  edgeNodeId: text('edge_node_id'),
   invoiceNumber: text('invoice_number').notNull().unique(),
   customerName: text('customer_name').notNull().default('Pelanggan Umum'),
   subtotal: bigint('subtotal', { mode: 'number' }).notNull().default(0),
@@ -583,6 +587,8 @@ export const syncDevices = pgTable('sync_devices', {
   branchId: integer('branch_id').references(() => branches.id).notNull(),
   deviceId: text('device_id').notNull().unique(),
   deviceName: text('device_name').notNull().default('Perangkat Kasir'),
+  deviceType: text('device_type').notNull().default('UNKNOWN'),
+  edgeNodeId: text('edge_node_id').notNull().default(''),
   lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
   revokedAt: timestamp('revoked_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),

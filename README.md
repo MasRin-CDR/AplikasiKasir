@@ -10,6 +10,7 @@ Aplikasi Point of Sale (POS) multi-cabang berbasis web & PWA untuk desktop dan A
   - **Owner**: Dapat memantau **Semua Cabang (Gabungan)** atau menyaring per cabang pada Dashboard, Riwayat Transaksi, dan Keuangan & Laba, serta berpindah cabang operasional melalui *Branch Switcher*.
 - **Keuangan & HPP Akurat**: Memisahkan omzet penjualan net pajak, HPP modal barang terjual, laba kotor, belanja restock persediaan, dan estimasi laba bersih.
 - **Keamanan Siap Produksi**: Sesi cookie `HttpOnly` di PostgreSQL, CSRF guard, `scrypt` password hashing, perbandingan `ADMIN_PASSCODE` *constant-time*, *rate limiter* (`express-rate-limit` + dukungan Upstash Redis REST), CORS allowlist ketat, dan sanitasi formula CSV.
+- **Edge Direct Access (Opsional)**: Mode tanpa sesi pengguna untuk Edge Server yang hanya dapat diakses melalui LAN/VPN privat; Cloud/Vercel tetap memakai autentikasi dan sinkronisasi Edge–Cloud tetap menggunakan kredensial server. Lihat bagian Direct Access di `DOCUMENTATION.md`.
 
 ## Menjalankan Secara Lokal
 

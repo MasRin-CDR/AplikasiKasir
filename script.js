@@ -6,6 +6,7 @@ const App = (() => {
   // ---------------------------------------------------------------------------
   const state = {
     user: null,
+    directAccess: false,
     settings: null,
     branches: [],
     categories: [],
@@ -389,17 +390,127 @@ const App = (() => {
   // ---------------------------------------------------------------------------
   // API CLIENT
   // ---------------------------------------------------------------------------
+  const DeviceIdentity = {
+    ID_KEY: 'kasirkita_device_id_v1',
+    NAME_KEY: 'kasirkita_device_name_v1',
+    identity: null,
+
+    createUuid() {
+      if (typeof crypto === 'undefined' || !crypto.getRandomValues) {
+        throw new Error('Browser ini tidak menyediakan generator UUID yang aman untuk identitas perangkat.');
+      }
+      if (crypto.randomUUID) return crypto.randomUUID();
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    },
+
+    detectType() {
+      const ua = String(navigator.userAgent || '').toLowerCase();
+      if (/android/.test(ua)) return 'ANDROID';
+      if (/iphone|ipad|ipod/.test(ua)) return 'IOS';
+      const platform = String(navigator.userAgentData?.platform || navigator.platform || '').toLowerCase();
+      if (/win/.test(platform)) return 'WINDOWS';
+      if (/mac/.test(platform)) return 'MACOS';
+      if (/linux/.test(platform)) return 'LINUX';
+      return 'OTHER';
+    },
+
+    get() {
+      if (this.identity) return this.identity;
+      const deviceType = this.detectType();
+      let deviceId = localStorage.getItem(this.ID_KEY);
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(deviceId || '')) {
+        deviceId = this.createUuid();
+        localStorage.setItem(this.ID_KEY, deviceId);
+      }
+      let deviceName = localStorage.getItem(this.NAME_KEY);
+      if (!deviceName || !deviceName.trim()) {
+        deviceName = `${deviceType}-${deviceId.slice(0, 4).toUpperCase()}`;
+        localStorage.setItem(this.NAME_KEY, deviceName);
+      }
+      this.identity = { deviceId, deviceName: deviceName.slice(0, 80), deviceType };
+      return this.identity;
+    },
+
+    headers() {
+      const identity = this.get();
+      return {
+        'X-POS-Device-ID': identity.deviceId,
+        'X-POS-Device-Name': identity.deviceName,
+        'X-POS-Device-Type': identity.deviceType,
+      };
+    },
+
+    setName(deviceName) {
+      const cleanName = String(deviceName || '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+      if (cleanName.length < 2 || cleanName.length > 80) {
+        throw new Error('Nama perangkat harus terdiri dari 2 sampai 80 karakter.');
+      }
+      localStorage.setItem(this.NAME_KEY, cleanName);
+      this.identity = { ...this.get(), deviceName: cleanName };
+      return this.identity;
+    },
+
+    openRenameDialog() {
+      const identity = this.get();
+      UI.openModal('Nama Perangkat', `
+        <form id="device-name-form" class="form-grid">
+          <div class="form-group">
+            <label for="device-name-input">Nama perangkat</label>
+            <input id="device-name-input" type="text" minlength="2" maxlength="80" required value="${Utils.escapeHtml(identity.deviceName)}" />
+          </div>
+          <div id="device-name-error" class="alert alert-danger hidden"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-outline" data-action="close-modal">Batal</button>
+            <button type="submit" class="btn btn-primary">Simpan Nama</button>
+          </div>
+        </form>
+      `);
+      document.getElementById('device-name-form')?.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const errorBox = document.getElementById('device-name-error');
+        const submit = event.currentTarget.querySelector('[type="submit"]');
+        errorBox.classList.add('hidden');
+        submit.disabled = true;
+        try {
+          const renamed = this.setName(document.getElementById('device-name-input').value);
+          await API.request('/api/devices/register', { method: 'POST' });
+          if (state.user?.kind === 'device') {
+            state.user.name = renamed.deviceName;
+            state.user.deviceName = renamed.deviceName;
+          }
+          Navigation.renderChrome();
+          UI.closeModal();
+          UI.toast('Nama perangkat berhasil diperbarui.');
+        } catch (err) {
+          errorBox.textContent = err.message;
+          errorBox.classList.remove('hidden');
+        } finally {
+          submit.disabled = false;
+        }
+      });
+    },
+  };
+
   const API = {
     async request(path, options = {}) {
+      const requestOptions = { ...options };
+      const includeDeviceIdentity = path !== '/api/auth/status' || requestOptions.includeDeviceIdentity === true;
+      delete requestOptions.includeDeviceIdentity;
       const headers = {
         'X-Requested-With': 'KasirKita-POS',
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(options.headers || {}),
+        ...(includeDeviceIdentity ? DeviceIdentity.headers() : {}),
+        ...(requestOptions.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(requestOptions.headers || {}),
       };
       let res;
       try {
         res = await fetch(path, {
-          ...options,
+          ...requestOptions,
           headers,
           credentials: 'same-origin',
         });
@@ -415,6 +526,7 @@ const App = (() => {
         }
         const err = new Error(data.error || `Permintaan gagal (${res.status}).`);
         err.status = res.status;
+        err.authMode = data.authMode;
         throw err;
       }
       return data;
@@ -679,10 +791,18 @@ const App = (() => {
     async bootstrap() {
       await Offline.loadQueue();
       const loader = document.getElementById('boot-loader');
+      let directAccessDetected = false;
       try {
-        const status = await API.request('/api/auth/status');
+        let status = await API.request('/api/auth/status');
+        directAccessDetected = status.authMode === 'disabled';
+        if (directAccessDetected && status.needsDeviceIdentity) {
+          DeviceIdentity.get();
+          status = await API.request('/api/auth/status', { includeDeviceIdentity: true });
+        }
         Auth.applyPublicBrand(status);
-        if (status.authenticated && status.user) {
+        if (status.authMode === 'disabled' && status.actor?.kind === 'device' && status.authenticated === false) {
+          await Auth.onDirectAccess(status.actor, status.settings);
+        } else if (status.authenticated && status.user) {
           await Auth.onLoginSuccess(status.user, status.settings);
         } else {
           Auth.showAuthScreen(
@@ -691,8 +811,12 @@ const App = (() => {
             Boolean(status.magicOwnerBootstrapEnabled)
           );
         }
-      } catch {
-        Auth.showAuthScreen(false, false, false);
+      } catch (err) {
+        if (directAccessDetected || err.authMode === 'disabled') {
+          Auth.showDirectAccessError(err.message);
+        } else {
+          Auth.showAuthScreen(false, false, false);
+        }
       } finally {
         loader.classList.add('hidden');
       }
@@ -714,13 +838,32 @@ const App = (() => {
 
     showAuthScreen(allowClaim, magicLinkEnabled = false, magicOwnerBootstrapEnabled = false) {
       state.user = null;
+      state.directAccess = false;
       document.getElementById('app-shell').classList.add('hidden');
       document.getElementById('auth-screen').classList.remove('hidden');
+      document.getElementById('direct-access-error')?.classList.add('hidden');
       Auth.initialOwnerClaimAllowed = allowClaim;
       Auth.magicLinkEnabled = magicLinkEnabled;
       Auth.magicOwnerBootstrapEnabled = magicOwnerBootstrapEnabled;
       document.getElementById('auth-tabs').classList.remove('hidden');
       Auth.switchAuthTab(allowClaim ? 'signup' : 'login');
+    },
+
+    showDirectAccessError(message) {
+      state.user = null;
+      state.directAccess = true;
+      document.getElementById('app-shell').classList.add('hidden');
+      document.getElementById('auth-screen').classList.remove('hidden');
+      document.getElementById('auth-tabs')?.classList.add('hidden');
+      document.getElementById('login-form')?.classList.add('hidden');
+      document.getElementById('claim-form')?.classList.add('hidden');
+      document.getElementById('signup-info')?.classList.add('hidden');
+      document.getElementById('magic-link-form')?.classList.add('hidden');
+      const errorBox = document.getElementById('direct-access-error');
+      const errorMessage = document.getElementById('direct-access-error-message');
+      if (errorMessage) errorMessage.textContent = message || 'Akses perangkat Edge tidak dapat disiapkan.';
+      errorBox?.classList.remove('hidden');
+      document.getElementById('direct-access-retry')?.addEventListener('click', () => location.reload(), { once: true });
     },
 
     switchAuthTab(tab) {
@@ -832,7 +975,22 @@ const App = (() => {
     },
 
     async onLoginSuccess(user, settings) {
-      state.user = user;
+      state.directAccess = false;
+      await Auth.enterApp(user, settings);
+    },
+
+    async onDirectAccess(actor, settings) {
+      state.directAccess = true;
+      await Auth.enterApp(actor, settings);
+      await Auth.registerDevice();
+      if (Auth.deviceHeartbeat) clearInterval(Auth.deviceHeartbeat);
+      Auth.deviceHeartbeat = setInterval(() => {
+        Auth.registerDevice();
+      }, 5 * 60 * 1000);
+    },
+
+    async enterApp(actor, settings) {
+      state.user = actor;
       state.settings = settings;
       state.ownerBranchFilter = '';
       document.getElementById('auth-screen').classList.add('hidden');
@@ -842,6 +1000,21 @@ const App = (() => {
       Navigation.switchView(startView);
       Offline.renderStatusUI();
       Offline.syncQueue().catch(() => {});
+    },
+
+    deviceHeartbeat: null,
+    deviceRegistrationWarningShown: false,
+
+    async registerDevice() {
+      try {
+        await API.request('/api/devices/register', { method: 'POST' });
+        Auth.deviceRegistrationWarningShown = false;
+      } catch (err) {
+        if (!Auth.deviceRegistrationWarningShown) {
+          UI.toast(`Pendaftaran perangkat gagal: ${err.message}`, 'warn');
+          Auth.deviceRegistrationWarningShown = true;
+        }
+      }
     },
 
     async loadAppContext() {
@@ -858,6 +1031,8 @@ const App = (() => {
     },
 
     async logout() {
+      if (Auth.deviceHeartbeat) clearInterval(Auth.deviceHeartbeat);
+      Auth.deviceHeartbeat = null;
       try {
         await API.request('/api/auth/logout', { method: 'POST' });
       } catch {
@@ -920,6 +1095,10 @@ const App = (() => {
       document.getElementById('sidebar-user-role').textContent = u.roleName || u.roleCode || '';
       document.getElementById('drawer-user-name').textContent = u.name || 'Pengguna';
       document.getElementById('drawer-user-role').textContent = `${u.roleName || ''} · ${u.branchName || ''}`;
+      document.getElementById('btn-device-rename-desktop')?.classList.toggle('hidden', u.kind !== 'device');
+      document.getElementById('btn-device-rename-mobile')?.classList.toggle('hidden', u.kind !== 'device');
+      document.getElementById('btn-logout-desktop')?.classList.toggle('hidden', u.kind === 'device');
+      document.getElementById('btn-logout-mobile')?.classList.toggle('hidden', u.kind === 'device');
 
       // Branch Switcher
       const switcher = document.getElementById('branch-switcher');
@@ -4283,6 +4462,8 @@ const App = (() => {
 
     document.getElementById('btn-logout-desktop')?.addEventListener('click', Auth.logout);
     document.getElementById('btn-logout-mobile')?.addEventListener('click', Auth.logout);
+    document.getElementById('btn-device-rename-desktop')?.addEventListener('click', () => DeviceIdentity.openRenameDialog());
+    document.getElementById('btn-device-rename-mobile')?.addEventListener('click', () => DeviceIdentity.openRenameDialog());
     document.getElementById('btn-mobile-drawer')?.addEventListener('click', Navigation.openDrawer);
     document.getElementById('btn-close-drawer')?.addEventListener('click', Navigation.closeDrawer);
     document.getElementById('mobile-drawer-backdrop')?.addEventListener('click', Navigation.closeDrawer);

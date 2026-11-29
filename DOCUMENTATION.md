@@ -107,8 +107,9 @@ Event sale, payment, expense, income, inventory/stock movement, purchase, serta 
 
 ```bash
 cp .env.example .env
-# Terapkan scripts/migrations/001_hybrid_sync.sql dan
-# scripts/migrations/002_two_way_sync.sql pada database Cloud dan setiap Edge.
+# Terapkan scripts/migrations/001_hybrid_sync.sql,
+# scripts/migrations/002_two_way_sync.sql, dan
+# scripts/migrations/003_edge_direct_access.sql pada database Cloud dan setiap Edge.
 docker compose --profile sync up -d --build
 ```
 
@@ -118,7 +119,29 @@ docker compose --profile sync up -d --build
 - Inbox memvalidasi business, branch, origin node, sequence, dan schema version. Event gagal tetap disimpan dan akhirnya berstatus `DEAD_LETTER`.
 - Event purchase dan cash register saat ini disimpan pada tabel khusus event; implementasi domain pembelian/register yang terintegrasi ke laporan belum ada pada skema POS ini.
 
-## 7. Backup dan Pemulihan
+## 7. Direct Access untuk Edge LAN (Opsional)
+
+Mode ini menonaktifkan sesi pengguna hanya pada Edge Server toko. Cloud/Vercel harus tetap memakai `AUTH_MODE=enabled`; server Cloud menolak `AUTH_MODE=disabled`. Mode ini tidak membuat akun atau sesi pengguna palsu. Perangkat dicatat menggunakan UUID browser, nama, tipe, cabang, Edge Node, waktu pertama terlihat, dan waktu terakhir terlihat. Device ID hanya metadata, bukan kredensial.
+
+Setelah membuat Edge Node di Cloud, salin `BUSINESS_ID`, `BRANCH_ID`, dan `EDGE_NODE_ID` UUID dari konfigurasi node. Pada Edge Server saja, atur:
+
+```env
+AUTH_MODE=disabled
+APP_ACCESS_MODE=OPEN_LAN
+OPEN_LAN_CIDRS=192.168.10.0/24
+BUSINESS_ID=<uuid-business>
+BRANCH_ID=<uuid-cabang>
+EDGE_NODE_ID=<uuid-edge-node>
+EDGE_SYNC_SECRET=<secret-node-minimal-32-karakter>
+```
+
+`OPEN_LAN_CIDRS` wajib berisi satu atau lebih jaringan RFC1918/IPv6 ULA privat, bukan rentang publik atau `/0`. Backend mengikat cabang dari UUID konfigurasi server dan mengabaikan `branchId` yang dikirim browser. UUID branch/business harus tersedia di database Edge; jangan mengaktifkan mode ini sebelum migration diterapkan dan konfigurasi node diverifikasi.
+
+Batasi Edge dengan firewall/VLAN agar hanya perangkat kasir dan VPN yang dapat terhubung. Jangan membuat port-forward dari internet publik. Karena pemeriksaan jaringan memakai alamat socket langsung (bukan `X-Forwarded-For` yang dapat dipalsukan), proxy HTTPS harus berada pada jaringan privat dan firewall harus membatasi jalurnya. Kredensial `EDGE_SYNC_SECRET` hanya boleh disimpan pada server Edge/Cloud, tidak pada browser. Direct mode tetap mempertahankan validasi stok, harga, pembayaran, dan transaksi.
+
+Untuk kembali ke autentikasi pengguna, ubah hanya `AUTH_MODE=enabled` lalu restart Edge. Data transaksi, sesi lama, Device ID, dan relasi cabang tidak dihapus. Sesi yang sebelumnya ada tetap tidak dipakai selama mode disabled.
+
+## 8. Backup dan Pemulihan
 
 - Jalankan backup PostgreSQL lokal:
   ```bash
@@ -132,8 +155,9 @@ docker compose --profile sync up -d --build
 - Jangan memulihkan file `dump` sambil worker sinkronisasi aktif.
 - Jika internet terputus, antrean transaksi tetap tersimpan melalui IndexedDB browser dan dicadangkan ke `localStorage`; sinkronisasi dilanjutkan otomatis saat koneksi kembali.
 
-## 8. Status Verifikasi
+## 9. Status Verifikasi
 
 - Build dan type-check adalah kriteria wajib sebelum deployment.
 - Integration test memerlukan PostgreSQL aktif melalui `DATABASE_URL` atau `DIRECT_URL`.
 - Type-check/build tidak menggantikan uji integrasi. Sinkronisasi cloud-edge memerlukan dua PostgreSQL, node terdaftar, migrasi yang diterapkan, dan skenario online/offline end-to-end; jangan menyatakan kriteria tersebut lulus tanpa bukti database dan pengujian pada kedua server.
+- Direct Access memerlukan uji jaringan pada VLAN/VPN toko, HTTPS, firewall, beberapa browser/perangkat, serta verifikasi isolasi cabang pada server Edge; unit test CIDR tidak menggantikan uji deployment tersebut.

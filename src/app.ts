@@ -4,6 +4,8 @@ import express, { NextFunction, Request, Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAllowedCorsOrigins, validateProductionSecurityConfig } from './lib/security.ts';
+import { getAuthMode, isAddressAllowed, parseOpenLanCidrs } from './lib/accessMode.ts';
+import { createOpenLanRateLimiter } from './lib/rateLimit.ts';
 import { apiRouter } from './routes/api.ts';
 
 if (process.env.VERCEL !== '1') {
@@ -59,10 +61,13 @@ export function isOriginAllowedForRequest(
 
 export function createApp(options: CreateAppOptions = {}): express.Express {
   validateProductionSecurityConfig();
+  const authMode = getAuthMode();
 
   const serveStatic = options.serveStatic ?? true;
   const app = express();
   const allowedOrigins = getAllowedCorsOrigins();
+  const openLanNetworks = authMode === 'disabled' ? parseOpenLanCidrs(process.env.OPEN_LAN_CIDRS) : [];
+  const openLanRateLimiter = authMode === 'disabled' ? createOpenLanRateLimiter() : null;
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -76,6 +81,13 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     next();
   });
 
+  app.use((req, res, next) => {
+    if (authMode !== 'disabled' || isAddressAllowed(req.socket.remoteAddress, openLanNetworks)) {
+      return next();
+    }
+    return res.status(403).json({ error: 'Akses mode OPEN_LAN hanya tersedia dari jaringan LAN/VPN yang diizinkan.' });
+  });
+
   // Strict CORS guard for /api (never uses wildcard '*' on authenticated endpoints)
   app.use('/api', (req, res, next) => {
     const origin = req.headers.origin;
@@ -85,6 +97,8 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     }
     return next();
   });
+
+  if (openLanRateLimiter) app.use('/api', openLanRateLimiter);
 
   app.use(
     '/api',
@@ -98,7 +112,14 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         origin: allowed ? origin : false,
         credentials: true,
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+        allowedHeaders: [
+          'Content-Type',
+          'Authorization',
+          'X-Requested-With',
+          'X-POS-Device-ID',
+          'X-POS-Device-Name',
+          'X-POS-Device-Type',
+        ],
         exposedHeaders: ['RateLimit', 'RateLimit-Policy', 'Retry-After'],
       });
     })

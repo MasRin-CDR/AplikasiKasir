@@ -111,3 +111,19 @@ export function createMagicLinkRateLimiter(): RateLimitRequestHandler {
     },
   });
 }
+
+export function createOpenLanRateLimiter(): RateLimitRequestHandler {
+  const windowMs = 60 * 1000;
+  const max = 3000;
+  return rateLimit({
+    windowMs,
+    max,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    keyGenerator: (req) => req.socket?.remoteAddress || 'unknown',
+    validate: { xForwardedForHeader: false, ip: false, keyGeneratorIpFallback: false },
+    message: {
+      error: 'Terlalu banyak permintaan dari perangkat ini. Tunggu sebentar lalu coba lagi.',
+    },
+  });
+}

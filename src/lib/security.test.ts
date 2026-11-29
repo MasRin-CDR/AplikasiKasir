@@ -126,6 +126,10 @@ test('resolveBranchScopeSync enforces strict non-Owner isolation and Owner conso
   assert.deepEqual(resolveBranchScopeSync(kasir, '1'), { allBranches: false, branchId: 2 });
   assert.deepEqual(resolveBranchScopeSync(kasir, 'ALL'), { allBranches: false, branchId: 2 });
   assert.deepEqual(resolveBranchScopeSync(supervisor, 1), { allBranches: false, branchId: 3 });
+  assert.deepEqual(
+    resolveBranchScopeSync({ roleCode: 'DEVICE', assignedBranchId: 17, branchId: 17 }, 99),
+    { allBranches: false, branchId: 17 }
+  );
 
   // OWNER defaults to allBranches when omitted or ALL
   assert.deepEqual(resolveBranchScopeSync(owner, undefined), { allBranches: true, branchId: null });

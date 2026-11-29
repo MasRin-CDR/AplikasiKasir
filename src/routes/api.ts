@@ -64,10 +64,14 @@ import {
   clearSessionCookie,
   createDbSession,
   extractSessionToken,
+  isDeviceActor,
   loadUserWithPermissions,
   requireAnyPermission,
+  requireEnabledAuth,
   requireAuth,
   requirePermission,
+  requireUserAccount,
+  resolveDeviceAccessActor,
   revokeDbSession,
 } from '../middleware/auth.ts';
 import {
@@ -79,6 +83,8 @@ import {
   resolveDateRange,
 } from '../utils/posMath.ts';
 import { broadcastRealtime } from '../lib/realtime.ts';
+import { getAuthMode } from '../lib/accessMode.ts';
+import { resolveEdgeDeploymentIds } from '../lib/edgeDeployment.ts';
 
 export const apiRouter = express.Router();
 
@@ -144,9 +150,23 @@ async function enqueueEdgeEvent(
   branchId: number,
   entityType: string,
   payload: Record<string, unknown>,
-  mutationId = crypto.randomUUID()
+  mutationId = crypto.randomUUID(),
+  actor?: AuthRequest['actor']
 ) {
-  if (Number(process.env.EDGE_BRANCH_ID) !== branchId) return;
+  const hasEdgeBranchConfig = Boolean(process.env.BRANCH_ID?.trim() || process.env.EDGE_BRANCH_ID?.trim());
+  if (!hasEdgeBranchConfig) return;
+  let edgeBranchId: number;
+  if (process.env.EDGE_BRANCH_ID?.trim()) {
+    edgeBranchId = Number(process.env.EDGE_BRANCH_ID);
+    if (!Number.isInteger(edgeBranchId) || edgeBranchId <= 0) {
+      throw new Error('EDGE_BRANCH_ID harus berupa ID cabang numerik yang valid.');
+    }
+  } else if (getAuthMode() === 'disabled' && isDeviceActor(actor)) {
+    edgeBranchId = actor.branchId;
+  } else {
+    edgeBranchId = (await resolveEdgeDeploymentIds()).branchId;
+  }
+  if (edgeBranchId !== branchId) return;
   const originNodeId = normalizeEdgeNodeId(process.env.EDGE_NODE_ID);
   if (!originNodeId) throw new Error('EDGE_NODE_ID must be configured before accepting offline changes.');
   const [branch] = await tx.select({ businessId: branches.businessId })
@@ -228,6 +248,37 @@ function getMagicLinkEmailConfig(): MagicLinkEmailConfig {
 apiRouter.get('/auth/status', async (req, res) => {
   try {
     await ensureSystemBootstrap();
+    if (getAuthMode() === 'disabled') {
+      if (!req.headers['x-pos-device-id']) {
+        return res.json({
+          authMode: 'disabled',
+          accessMode: 'OPEN_LAN',
+          authenticated: false,
+          needsDeviceIdentity: true,
+        });
+      }
+      const actor = await resolveDeviceAccessActor(req);
+      if (!actor) {
+        return res.status(403).json({
+          authMode: 'disabled',
+          authenticated: false,
+          error: 'Perangkat tidak terikat pada konfigurasi cabang Edge yang aktif.',
+        });
+      }
+      const settings = (await getBranchSettings(actor.branchId)) || (await getMainBranchDefaultSettings());
+      return res.json({
+        authMode: 'disabled',
+        accessMode: 'OPEN_LAN',
+        authenticated: false,
+        actor,
+        settings,
+        storeName: settings?.storeName || actor.branchName,
+        appName: settings?.appName || 'KasirKita POS',
+        logoUrl: settings?.logoUrl || '',
+        primaryColor: settings?.primaryColor || '#059669',
+      });
+    }
+
     const ownerRole = (await db.select().from(roles).where(eq(roles.code, 'OWNER')).limit(1))[0];
     const ownerUsers = ownerRole
       ? await db
@@ -279,11 +330,71 @@ apiRouter.get('/auth/status', async (req, res) => {
       primaryColor: activeSettings?.primaryColor || '#059669',
     });
   } catch (err) {
+    if (getAuthMode() === 'disabled') {
+      console.error('Gagal memuat status direct access pada Edge.', err);
+      return res.status(503).json({
+        authMode: 'disabled',
+        authenticated: false,
+        error: 'Server Edge belum siap. Periksa database dan konfigurasi cabang, lalu coba lagi.',
+      });
+    }
     return sanitizeError(res, 500, 'Gagal memeriksa status sistem.', err);
   }
 });
 
-apiRouter.post('/auth/magic-link/request', magicLinkLimiter, async (req, res) => {
+apiRouter.post('/devices/register', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    if (!isDeviceActor(req.actor)) {
+      return res.status(403).json({ error: 'Registrasi perangkat hanya tersedia pada Edge direct access mode.' });
+    }
+
+    const actor = req.actor;
+    const [registered] = await db.insert(syncDevices).values({
+      branchId: actor.branchId,
+      deviceId: actor.deviceId,
+      deviceName: actor.deviceName,
+      deviceType: actor.deviceType,
+      edgeNodeId: actor.edgeNodeId,
+      lastSeenAt: new Date(),
+    }).onConflictDoUpdate({
+      target: syncDevices.deviceId,
+      set: {
+        deviceName: actor.deviceName,
+        deviceType: actor.deviceType,
+        edgeNodeId: actor.edgeNodeId,
+        lastSeenAt: new Date(),
+      },
+      setWhere: and(
+        eq(syncDevices.branchId, actor.branchId),
+        isNull(syncDevices.revokedAt)
+      ),
+    }).returning({ deviceId: syncDevices.deviceId });
+    if (!registered) {
+      const [existing] = await db.select().from(syncDevices)
+        .where(eq(syncDevices.deviceId, actor.deviceId))
+        .limit(1);
+      if (existing?.revokedAt) {
+        return res.status(403).json({ error: 'Perangkat ini telah dinonaktifkan.' });
+      }
+      if (existing && existing.branchId !== actor.branchId) {
+        return res.status(409).json({ error: 'Device ID telah terdaftar pada cabang lain.' });
+      }
+      return res.status(409).json({ error: 'Registrasi perangkat tidak dapat diperbarui.' });
+    }
+    return res.json({
+      success: true,
+      deviceId: actor.deviceId,
+      deviceName: actor.deviceName,
+      deviceType: actor.deviceType,
+      branchId: actor.branchId,
+      edgeNodeId: actor.edgeNodeId,
+    });
+  } catch (err) {
+    return sanitizeError(res, 500, 'Gagal mendaftarkan perangkat Edge.', err);
+  }
+});
+
+apiRouter.post('/auth/magic-link/request', magicLinkLimiter, requireEnabledAuth, async (req, res) => {
   try {
     await ensureSystemBootstrap();
     const body = req.body || {};
@@ -365,7 +476,7 @@ apiRouter.post('/auth/magic-link/request', magicLinkLimiter, async (req, res) =>
   }
 });
 
-apiRouter.get('/auth/magic-link/confirm', (req, res) => {
+apiRouter.get('/auth/magic-link/confirm', requireEnabledAuth, (req, res) => {
   const token = typeof req.query.token === 'string' ? req.query.token : '';
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -377,7 +488,7 @@ apiRouter.get('/auth/magic-link/confirm', (req, res) => {
   return res.type('html').send(`<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Konfirmasi masuk</title><main><h1>Konfirmasi masuk KasirKita POS</h1><p>Tautan hanya dapat digunakan sekali dan berlaku selama 15 menit.</p><form method="post" action="/api/auth/magic-link/verify?token=${token}"><button type="submit">Lanjutkan masuk</button></form></main></html>`);
 });
 
-apiRouter.post('/auth/magic-link/verify', async (req, res) => {
+apiRouter.post('/auth/magic-link/verify', requireEnabledAuth, async (req, res) => {
   try {
     await ensureSystemBootstrap();
     const rawToken = typeof req.query.token === 'string' ? req.query.token : '';
@@ -523,7 +634,7 @@ apiRouter.post('/auth/magic-link/verify', async (req, res) => {
   }
 });
 
-apiRouter.post('/auth/claim-owner', claimOwnerLimiter, async (req, res) => {
+apiRouter.post('/auth/claim-owner', claimOwnerLimiter, requireEnabledAuth, async (req, res) => {
   try {
     await ensureSystemBootstrap();
     const { name, email, password, passcode } = req.body || {};
@@ -643,7 +754,7 @@ apiRouter.post('/auth/claim-owner', claimOwnerLimiter, async (req, res) => {
   }
 });
 
-apiRouter.post('/auth/login', loginEndpointLimiter, async (req, res) => {
+apiRouter.post('/auth/login', loginEndpointLimiter, requireEnabledAuth, async (req, res) => {
   try {
     await ensureSystemBootstrap();
     const { identifier, password } = req.body || {};
@@ -726,7 +837,7 @@ apiRouter.post('/auth/login', loginEndpointLimiter, async (req, res) => {
   }
 });
 
-apiRouter.post('/auth/logout', async (req, res) => {
+apiRouter.post('/auth/logout', requireEnabledAuth, async (req, res) => {
   try {
     const { rawToken } = extractSessionToken(req);
     if (rawToken) {
@@ -742,9 +853,9 @@ apiRouter.post('/auth/logout', async (req, res) => {
 
 apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const settings = await getBranchSettings(req.authUser!.branchId);
+    const settings = await getBranchSettings(req.actor!.branchId);
     return res.json({
-      user: req.authUser,
+      user: req.actor,
       settings,
     });
   } catch (err) {
@@ -758,14 +869,14 @@ apiRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res) => {
 
 apiRouter.get('/branches', requireAuth, async (req: AuthRequest, res) => {
   try {
-    if (req.authUser!.roleCode === 'OWNER') {
+    if (req.actor!.roleCode === 'OWNER') {
       const all = await db.select().from(branches).orderBy(branches.id);
       return res.json({ branches: all });
     }
     const mine = await db
       .select()
       .from(branches)
-      .where(eq(branches.id, req.authUser!.assignedBranchId))
+      .where(eq(branches.id, req.actor!.assignedBranchId))
       .limit(1);
     return res.json({ branches: mine });
   } catch (err) {
@@ -775,7 +886,7 @@ apiRouter.get('/branches', requireAuth, async (req: AuthRequest, res) => {
 
 apiRouter.post('/branches', requireAuth, async (req: AuthRequest, res) => {
   try {
-    if (req.authUser!.roleCode !== 'OWNER') {
+    if (req.actor!.roleCode !== 'OWNER') {
       return res.status(403).json({ error: 'Hanya Owner yang dapat menambah cabang baru.' });
     }
     const { code, name, address, phone } = req.body || {};
@@ -798,7 +909,7 @@ apiRouter.post('/branches', requireAuth, async (req: AuthRequest, res) => {
         })
         .returning();
 
-      const mainSettings = await getBranchSettings(req.authUser!.branchId);
+      const mainSettings = await getBranchSettings(req.actor!.branchId);
       await tx.insert(businessSettings).values({
         branchId: br.id,
         appName: mainSettings?.appName || 'KasirKita POS',
@@ -830,9 +941,9 @@ apiRouter.post('/branches', requireAuth, async (req: AuthRequest, res) => {
 
     await writeAuditLog({
       branchId: createdBranch.id,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'CREATE_BRANCH',
       entityType: 'BRANCH',
       entityId: createdBranch.id,
@@ -847,7 +958,7 @@ apiRouter.post('/branches', requireAuth, async (req: AuthRequest, res) => {
 
 apiRouter.post('/branches/switch', requireAuth, async (req: AuthRequest, res) => {
   try {
-    if (req.authUser!.roleCode !== 'OWNER') {
+    if (req.actor!.roleCode !== 'OWNER') {
       return res.status(403).json({ error: 'Hanya Owner yang dapat berpindah cabang.' });
     }
     const branchId = Number(req.body?.branchId);
@@ -865,7 +976,7 @@ apiRouter.post('/branches/switch', requireAuth, async (req: AuthRequest, res) =>
     if (req.sessionId) {
       await db.update(sessions).set({ branchId: target.id }).where(eq(sessions.id, req.sessionId));
     }
-    const updatedUser = await loadUserWithPermissions(req.authUser!.id, target.id);
+    const updatedUser = await loadUserWithPermissions(req.actor!.id, target.id);
     const settings = await getBranchSettings(target.id);
     return res.json({ user: updatedUser, settings });
   } catch (err) {
@@ -879,17 +990,17 @@ apiRouter.post('/branches/switch', requireAuth, async (req: AuthRequest, res) =>
 
 apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
-    const activeBranchId = scope.allBranches ? req.authUser!.branchId : scope.branchId!;
+    const scope = await resolveBranchScope(req.actor!, req.query.branchId);
+    const activeBranchId = scope.allBranches ? req.actor!.branchId : scope.branchId!;
     const settings = await getBranchSettings(activeBranchId);
     const allCats = await db.select().from(categories).orderBy(categories.type, categories.name);
     const allUnits = await db.select().from(units).orderBy(units.name);
     const allBranches =
-      req.authUser!.roleCode === 'OWNER'
+      req.actor!.roleCode === 'OWNER'
         ? await db.select().from(branches).orderBy(branches.id)
-        : await db.select().from(branches).where(eq(branches.id, req.authUser!.assignedBranchId));
+        : await db.select().from(branches).where(eq(branches.id, req.actor!.assignedBranchId));
     const branchSettingsList =
-      req.authUser!.roleCode === 'OWNER' && scope.allBranches
+      req.actor!.roleCode === 'OWNER' && scope.allBranches
         ? await db.select().from(businessSettings).orderBy(businessSettings.branchId)
         : settings
           ? [settings]
@@ -909,7 +1020,7 @@ apiRouter.get('/settings', requireAuth, async (req: AuthRequest, res) => {
 
 apiRouter.put('/settings', requireAuth, requirePermission('settings.manage'), async (req: AuthRequest, res) => {
   try {
-    const branchId = await resolveWriteBranchId(req.authUser!, req.body?.branchId ?? req.query.branchId);
+    const branchId = await resolveWriteBranchId(req.actor!, req.body?.branchId ?? req.query.branchId);
     const current = await getBranchSettings(branchId);
     if (!current) return res.status(404).json({ error: 'Pengaturan cabang belum tersedia.' });
 
@@ -943,9 +1054,9 @@ apiRouter.put('/settings', requireAuth, requirePermission('settings.manage'), as
 
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'UPDATE_SETTINGS',
       entityType: 'BUSINESS_SETTINGS',
       entityId: updated.id,
@@ -965,10 +1076,10 @@ apiRouter.post('/categories', requireAuth, async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'Nama kategori wajib diisi.' });
     }
     const validType = ['product', 'expense', 'income'].includes(type) ? type : 'product';
-    if (validType === 'product' && req.authUser?.roleCode !== 'OWNER' && !req.authUser?.permissions.includes('catalog.manage')) {
+    if (validType === 'product' && req.actor?.roleCode !== 'OWNER' && !req.actor?.permissions.includes('catalog.manage')) {
       return res.status(403).json({ error: 'Tidak memiliki izin mengelola kategori produk.' });
     }
-    if (validType !== 'product' && req.authUser?.roleCode !== 'OWNER' && !req.authUser?.permissions.includes('finance.manage')) {
+    if (validType !== 'product' && req.actor?.roleCode !== 'OWNER' && !req.actor?.permissions.includes('finance.manage')) {
       return res.status(403).json({ error: 'Tidak memiliki izin mengelola kategori keuangan.' });
     }
 
@@ -1020,15 +1131,15 @@ apiRouter.post('/units', requireAuth, requirePermission('catalog.manage'), async
 
 apiRouter.post('/demo/mode', requireAuth, requirePermission('settings.manage'), async (req: AuthRequest, res) => {
   try {
-    const branchId = req.authUser!.branchId;
+    const branchId = req.actor!.branchId;
     const { action } = req.body || {};
     if (action === 'clear') {
       await clearDemoData();
       await writeAuditLog({
         branchId,
-        userId: req.authUser?.id,
-        userName: req.authUser?.name,
-        userRole: req.authUser?.roleCode,
+        userId: req.actor?.id,
+        userName: req.actor?.name,
+        userRole: req.actor?.roleCode,
         action: 'CLEAR_DEMO_DATA',
         entityType: 'SYSTEM',
         summary: 'Menghapus seluruh data demo untuk masuk ke mode produksi bersih',
@@ -1165,10 +1276,10 @@ apiRouter.get(
       const requestedBranch =
         req.query.branchId !== undefined
           ? req.query.branchId
-          : req.authUser!.roleCode === 'OWNER'
+          : req.actor!.roleCode === 'OWNER'
             ? undefined
-            : req.authUser!.assignedBranchId;
-      const scope = await resolveBranchScope(req.authUser!, requestedBranch);
+            : req.actor!.assignedBranchId;
+      const scope = await resolveBranchScope(req.actor!, requestedBranch);
       const includeArchived = req.query.includeArchived === '1';
       let items = await getHydratedProducts(scope, includeArchived);
 
@@ -1234,7 +1345,7 @@ apiRouter.get(
   requireAnyPermission(['pos.sell', 'catalog.view']),
   async (req: AuthRequest, res) => {
     try {
-      const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+      const scope = await resolveBranchScope(req.actor!, req.query.branchId);
       const bCond = branchCondition(products.branchId, scope);
       const code = String(req.params.code || '').trim();
       if (!code) return res.status(400).json({ error: 'Kode barcode kosong.' });
@@ -1311,7 +1422,7 @@ apiRouter.post('/products', requireAuth, requirePermission('catalog.manage'), as
       return res.status(400).json({ error: 'Nama produk dan SKU wajib diisi.' });
     }
 
-    const branchId = await resolveWriteBranchId(req.authUser!, body.branchId);
+    const branchId = await resolveWriteBranchId(req.actor!, body.branchId);
     const costPrice = Math.max(0, Math.round(Number(body.costPrice) || 0));
     const sellPrice = Math.max(0, Math.round(Number(body.sellPrice) || 0));
     const minStock = Math.max(0, Math.floor(Number(body.minStock) || 5));
@@ -1365,8 +1476,8 @@ apiRouter.post('/products', requireAuth, requirePermission('catalog.manage'), as
         branchId,
         productId: prod.id,
         variantId: null,
-        userId: req.authUser?.id,
-        userName: req.authUser?.name || 'Sistem',
+        userId: req.actor?.id,
+        userName: req.actor?.name || 'Sistem',
         oldCostPrice: 0,
         newCostPrice: costPrice,
         oldSellPrice: 0,
@@ -1415,7 +1526,7 @@ apiRouter.post('/products', requireAuth, requirePermission('catalog.manage'), as
               branchId,
               productId: prod.id,
               variantId: variant.id,
-              userId: req.authUser?.id,
+              userId: req.actor?.id,
               type: 'IN',
               quantityDelta: vStock,
               previousQty: 0,
@@ -1450,7 +1561,7 @@ apiRouter.post('/products', requireAuth, requirePermission('catalog.manage'), as
             branchId,
             productId: prod.id,
             variantId: null,
-            userId: req.authUser?.id,
+            userId: req.actor?.id,
             type: 'IN',
             quantityDelta: initialStock,
             previousQty: 0,
@@ -1467,9 +1578,9 @@ apiRouter.post('/products', requireAuth, requirePermission('catalog.manage'), as
 
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'CREATE_PRODUCT',
       entityType: 'PRODUCT',
       entityId: createdId,
@@ -1497,7 +1608,7 @@ apiRouter.put('/products/:id', requireAuth, requirePermission('catalog.manage'),
       .where(eq(products.id, id))
       .limit(1);
     if (!existing) return res.status(404).json({ error: 'Produk tidak ditemukan.' });
-    if (req.authUser!.roleCode !== 'OWNER' && existing.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && existing.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Akses ditolak: produk milik cabang lain.' });
     }
     const branchId = existing.branchId;
@@ -1546,8 +1657,8 @@ apiRouter.put('/products/:id', requireAuth, requirePermission('catalog.manage'),
           branchId,
           productId: id,
           variantId: null,
-          userId: req.authUser?.id,
-          userName: req.authUser?.name || 'Sistem',
+          userId: req.actor?.id,
+          userName: req.actor?.name || 'Sistem',
           oldCostPrice: existing.costPrice,
           newCostPrice,
           oldSellPrice: existing.sellPrice,
@@ -1610,8 +1721,8 @@ apiRouter.put('/products/:id', requireAuth, requirePermission('catalog.manage'),
                 branchId,
                 productId: id,
                 variantId: prevVar.id,
-                userId: req.authUser?.id,
-                userName: req.authUser?.name || 'Sistem',
+                userId: req.actor?.id,
+                userName: req.actor?.name || 'Sistem',
                 oldCostPrice: prevVar.costPrice,
                 newCostPrice: vCost,
                 oldSellPrice: prevVar.sellPrice,
@@ -1647,9 +1758,9 @@ apiRouter.put('/products/:id', requireAuth, requirePermission('catalog.manage'),
 
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'UPDATE_PRODUCT',
       entityType: 'PRODUCT',
       entityId: id,
@@ -1671,13 +1782,13 @@ apiRouter.get(
   requireAnyPermission(['catalog.view', 'catalog.manage', 'audit.view']),
   async (req: AuthRequest, res) => {
     try {
-      const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+      const scope = await resolveBranchScope(req.actor!, req.query.branchId);
       const id = Number(req.params.id);
       if (!Number.isInteger(id)) return res.status(400).json({ error: 'ID produk tidak valid.' });
 
       const [prod] = await db.select({ id: products.id, branchId: products.branchId }).from(products).where(eq(products.id, id)).limit(1);
       if (!prod) return res.status(404).json({ error: 'Produk tidak ditemukan.' });
-      if (req.authUser!.roleCode !== 'OWNER' && prod.branchId !== req.authUser!.assignedBranchId) {
+      if (req.actor!.roleCode !== 'OWNER' && prod.branchId !== req.actor!.assignedBranchId) {
         return res.status(403).json({ error: 'Akses ditolak: riwayat harga milik cabang lain.' });
       }
       if (!scope.allBranches && scope.branchId && prod.branchId !== scope.branchId) {
@@ -1714,7 +1825,7 @@ apiRouter.post('/products/:id/duplicate', requireAuth, requirePermission('catalo
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'ID produk tidak valid.' });
     const [srcRow] = await db.select().from(products).where(eq(products.id, id)).limit(1);
     if (!srcRow) return res.status(404).json({ error: 'Produk sumber tidak ditemukan.' });
-    if (req.authUser!.roleCode !== 'OWNER' && srcRow.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && srcRow.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Akses ditolak: produk milik cabang lain.' });
     }
     const branchId = srcRow.branchId;
@@ -1754,9 +1865,9 @@ apiRouter.post('/products/:id/duplicate', requireAuth, requirePermission('catalo
 
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'DUPLICATE_PRODUCT',
       entityType: 'PRODUCT',
       entityId: dup.id,
@@ -1776,7 +1887,7 @@ apiRouter.post('/products/:id/archive', requireAuth, requirePermission('catalog.
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'ID produk tidak valid.' });
     const [existing] = await db.select().from(products).where(eq(products.id, id)).limit(1);
     if (!existing) return res.status(404).json({ error: 'Produk tidak ditemukan.' });
-    if (req.authUser!.roleCode !== 'OWNER' && existing.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && existing.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Akses ditolak: produk milik cabang lain.' });
     }
     const branchId = existing.branchId;
@@ -1790,9 +1901,9 @@ apiRouter.post('/products/:id/archive', requireAuth, requirePermission('catalog.
 
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: isArchived ? 'ARCHIVE_PRODUCT' : 'RESTORE_PRODUCT',
       entityType: 'PRODUCT',
       entityId: id,
@@ -1818,7 +1929,7 @@ apiRouter.post('/products/barcode-register', requireAuth, requirePermission('cat
     if (!prod) {
       return res.status(404).json({ error: 'Produk tidak ditemukan.' });
     }
-    if (req.authUser!.roleCode !== 'OWNER' && prod.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && prod.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Akses ditolak: produk milik cabang lain.' });
     }
     const branchId = prod.branchId;
@@ -1837,9 +1948,9 @@ apiRouter.post('/products/barcode-register', requireAuth, requirePermission('cat
 
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'REGISTER_BARCODE',
       entityType: 'PRODUCT',
       entityId: prod.id,
@@ -1859,7 +1970,7 @@ apiRouter.post('/products/import-csv', requireAuth, requirePermission('catalog.m
       return res.status(400).json({ error: 'Tidak ada baris produk untuk diimpor.' });
     }
 
-    const branchId = await resolveWriteBranchId(req.authUser!, req.body?.branchId);
+    const branchId = await resolveWriteBranchId(req.actor!, req.body?.branchId);
     const allCats = await db.select().from(categories).where(eq(categories.type, 'product'));
     const allUnits = await db.select().from(units);
     let importedCount = 0;
@@ -1914,8 +2025,8 @@ apiRouter.post('/products/import-csv', requireAuth, requirePermission('catalog.m
               branchId,
               productId: existing[0].id,
               variantId: null,
-              userId: req.authUser?.id,
-              userName: req.authUser?.name || 'Sistem',
+              userId: req.actor?.id,
+              userName: req.actor?.name || 'Sistem',
               oldCostPrice: existing[0].costPrice,
               newCostPrice: newCost,
               oldSellPrice: existing[0].sellPrice,
@@ -1968,9 +2079,9 @@ apiRouter.post('/products/import-csv', requireAuth, requirePermission('catalog.m
 
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'IMPORT_CSV',
       entityType: 'PRODUCT',
       summary: `Mengimpor ${importedCount} produk dari file CSV`,
@@ -1992,7 +2103,7 @@ apiRouter.post('/inventory/adjust', requireAuth, requirePermission('stock.adjust
       return res.status(400).json({ error: 'Parameter penyesuaian stok tidak valid.' });
     }
 
-    const writeBranchId = await resolveWriteBranchId(req.authUser!, req.body?.branchId);
+    const writeBranchId = await resolveWriteBranchId(req.actor!, req.body?.branchId);
     const result = await db.transaction(async (tx) => {
       const [prod] = await tx
         .select({ id: products.id, name: products.name, branchId: products.branchId })
@@ -2052,7 +2163,7 @@ apiRouter.post('/inventory/adjust', requireAuth, requirePermission('stock.adjust
         branchId: writeBranchId,
         productId: pId,
         variantId: vId,
-        userId: req.authUser?.id,
+        userId: req.actor?.id,
         type,
         quantityDelta: delta,
         previousQty: prevQty,
@@ -2061,16 +2172,16 @@ apiRouter.post('/inventory/adjust', requireAuth, requirePermission('stock.adjust
         referenceId: `ADJ-${Date.now()}`,
         note: String(note || '').trim() || `Penyesuaian stok (${type})`,
       }).returning();
-      await enqueueEdgeEvent(tx, writeBranchId, 'INVENTORY_ADJUSTED', { movement });
+      await enqueueEdgeEvent(tx, writeBranchId, 'INVENTORY_ADJUSTED', { movement }, undefined, req.actor);
 
       return { productName: prod.name, prevQty, newQty, delta };
     });
 
     await writeAuditLog({
       branchId: writeBranchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'STOCK_ADJUST',
       entityType: 'INVENTORY',
       entityId: pId,
@@ -2092,7 +2203,7 @@ apiRouter.get(
   requireAnyPermission(['catalog.view', 'stock.adjust', 'audit.view']),
   async (req: AuthRequest, res) => {
     try {
-      const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+      const scope = await resolveBranchScope(req.actor!, req.query.branchId);
       const bCond = branchCondition(stockMovements.branchId, scope);
       const productId = req.query.productId ? Number(req.query.productId) : null;
       const conds = [];
@@ -2137,7 +2248,7 @@ apiRouter.get(
 apiRouter.post('/sales', requireAuth, requirePermission('pos.sell'), async (req: AuthRequest, res) => {
   try {
     const body = req.body || {};
-    const branchId = await resolveWriteBranchId(req.authUser!, body.branchId);
+    const branchId = await resolveWriteBranchId(req.actor!, body.branchId);
     const clientMutationId =
       typeof body.clientMutationId === 'string' && body.clientMutationId.trim()
         ? body.clientMutationId.trim()
@@ -2190,9 +2301,9 @@ apiRouter.post('/sales', requireAuth, requirePermission('pos.sell'), async (req:
 
     const settings = await getBranchSettings(branchId);
     const canEditPrice =
-      req.authUser!.roleCode === 'OWNER' || req.authUser!.permissions.includes('pos.edit_price');
+      req.actor!.roleCode === 'OWNER' || req.actor!.permissions.includes('pos.edit_price');
     const canDiscount =
-      req.authUser!.roleCode === 'OWNER' || req.authUser!.permissions.includes('pos.discount');
+      req.actor!.roleCode === 'OWNER' || req.actor!.permissions.includes('pos.discount');
 
     const cartDiscountType = body.cartDiscountType === 'percent' ? 'percent' : 'fixed';
     const cartDiscountValue = Math.max(0, Number(body.cartDiscountValue) || 0);
@@ -2203,7 +2314,7 @@ apiRouter.post('/sales', requireAuth, requirePermission('pos.sell'), async (req:
     }
 
     if (
-      req.authUser!.roleCode === 'KASIR' &&
+      req.actor!.roleCode === 'KASIR' &&
       cartDiscountType === 'percent' &&
       settings &&
       cartDiscountValue > settings.maxCashierDiscountPct
@@ -2374,8 +2485,11 @@ apiRouter.post('/sales', requireAuth, requirePermission('pos.sell'), async (req:
         .values({
           clientMutationId,
           branchId,
-          cashierId: req.authUser?.id ?? null,
-          cashierName: req.authUser?.name || 'Kasir',
+          cashierId: req.actor?.id ?? null,
+          cashierName: req.actor?.name || 'Kasir',
+          deviceId: isDeviceActor(req.actor) ? req.actor.deviceId : null,
+          deviceName: isDeviceActor(req.actor) ? req.actor.deviceName : 'Perangkat tidak diketahui',
+          edgeNodeId: isDeviceActor(req.actor) ? req.actor.edgeNodeId : null,
           invoiceNumber,
           customerName: String(body.customerName || 'Pelanggan Umum').trim() || 'Pelanggan Umum',
           subtotal: totals.subtotal,
@@ -2424,7 +2538,7 @@ apiRouter.post('/sales', requireAuth, requirePermission('pos.sell'), async (req:
           branchId,
           productId: line.productId,
           variantId: line.variantId,
-          userId: req.authUser?.id,
+          userId: req.actor?.id,
           type: 'SALE',
           quantityDelta: -line.qty,
           previousQty: line.prevQty,
@@ -2475,7 +2589,7 @@ apiRouter.post('/sales', requireAuth, requirePermission('pos.sell'), async (req:
       await tx.insert(incomeRecords).values({
         branchId,
         categoryId: saleCat?.id ?? null,
-        userId: req.authUser?.id,
+        userId: req.actor?.id,
         saleId: sale.id,
         transactionRef: invoiceNumber,
         incomeDate,
@@ -2493,16 +2607,16 @@ apiRouter.post('/sales', requireAuth, requirePermission('pos.sell'), async (req:
       // On an Edge node, the business transaction and its replication intent
       // must commit together. If this insert fails, the entire sale rolls back
       // rather than silently creating a sale that can never reach the Cloud.
-      await enqueueEdgeEvent(tx, branchId, 'SALE_CREATED', { sale: completedSale }, clientMutationId);
+      await enqueueEdgeEvent(tx, branchId, 'SALE_CREATED', { sale: completedSale }, clientMutationId, req.actor);
 
       return completedSale;
     });
 
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'CREATE_SALE',
       entityType: 'SALE',
       entityId: createdSale.id,
@@ -2534,7 +2648,7 @@ apiRouter.get(
   requireAnyPermission(['pos.sell', 'finance.view', 'pos.void_sale', 'pos.refund']),
   async (req: AuthRequest, res) => {
     try {
-      const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+      const scope = await resolveBranchScope(req.actor!, req.query.branchId);
       const bCond = branchCondition(sales.branchId, scope);
       const { startDate, endDate, paymentMethod, cashier, status, search } = req.query;
       const conditions = [];
@@ -2636,7 +2750,7 @@ apiRouter.post('/sales/:id/reprint', requireAuth, requirePermission('pos.sell'),
       .limit(1);
     if (!saleRow) return res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
 
-    if (req.authUser!.roleCode !== 'OWNER' && saleRow.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && saleRow.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Akses ditolak: Anda tidak dapat mencetak ulang transaksi cabang lain.' });
     }
 
@@ -2665,7 +2779,7 @@ apiRouter.post('/sales/:id/void', requireAuth, requirePermission('pos.void_sale'
     const [sale] = await db.select().from(sales).where(eq(sales.id, id)).limit(1);
     if (!sale) return res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
 
-    if (req.authUser!.roleCode !== 'OWNER' && sale.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && sale.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Akses ditolak: Anda tidak dapat membatalkan transaksi cabang lain.' });
     }
     if (sale.status === 'VOIDED') return res.status(400).json({ error: 'Transaksi sudah dibatalkan.' });
@@ -2695,7 +2809,7 @@ apiRouter.post('/sales/:id/void', requireAuth, requirePermission('pos.void_sale'
             branchId: saleBranchId,
             productId: item.productId,
             variantId: item.variantId,
-            userId: req.authUser?.id,
+            userId: req.actor?.id,
             type: 'VOID',
             quantityDelta: remainingToRestore,
             previousQty: prevQty,
@@ -2704,7 +2818,7 @@ apiRouter.post('/sales/:id/void', requireAuth, requirePermission('pos.void_sale'
             referenceId: sale.invoiceNumber,
             note: `Pembatalan ${sale.invoiceNumber}: ${reason}`,
           }).returning();
-          await enqueueEdgeEvent(tx, saleBranchId, 'STOCK_MOVEMENT_CREATED', { movement });
+          await enqueueEdgeEvent(tx, saleBranchId, 'STOCK_MOVEMENT_CREATED', { movement }, undefined, req.actor);
         }
       }
 
@@ -2713,19 +2827,19 @@ apiRouter.post('/sales/:id/void', requireAuth, requirePermission('pos.void_sale'
         .set({
           status: 'VOIDED',
           voidReason: reason,
-          voidedByName: req.authUser?.name || 'Supervisor',
+          voidedByName: req.actor?.name || 'Supervisor',
           voidedAt: new Date(),
         })
         .where(eq(sales.id, id))
         .returning();
-      await enqueueEdgeEvent(tx, saleBranchId, 'SALE_UPDATED', { sale: updatedSale });
+      await enqueueEdgeEvent(tx, saleBranchId, 'SALE_UPDATED', { sale: updatedSale }, undefined, req.actor);
     });
 
     await writeAuditLog({
       branchId: saleBranchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'VOID_SALE',
       entityType: 'SALE',
       entityId: id,
@@ -2752,7 +2866,7 @@ apiRouter.post('/sales/:id/refund', requireAuth, requirePermission('pos.refund')
     const [sale] = await db.select().from(sales).where(eq(sales.id, id)).limit(1);
     if (!sale) return res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
 
-    if (req.authUser!.roleCode !== 'OWNER' && sale.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && sale.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Akses ditolak: Anda tidak dapat merefund transaksi cabang lain.' });
     }
     if (sale.status === 'VOIDED' || sale.status === 'REFUNDED') {
@@ -2800,7 +2914,7 @@ apiRouter.post('/sales/:id/refund', requireAuth, requirePermission('pos.refund')
               branchId: saleBranchId,
               productId: saleItem.productId,
               variantId: saleItem.variantId,
-              userId: req.authUser?.id,
+              userId: req.actor?.id,
               type: 'REFUND',
               quantityDelta: qtyToRefund,
               previousQty: prevQty,
@@ -2809,7 +2923,7 @@ apiRouter.post('/sales/:id/refund', requireAuth, requirePermission('pos.refund')
               referenceId: sale.invoiceNumber,
               note: `Retur ${qtyToRefund}x ${saleItem.productName}: ${reason || 'Pengembalian barang'}`,
             }).returning();
-            await enqueueEdgeEvent(tx, saleBranchId, 'STOCK_MOVEMENT_CREATED', { movement });
+            await enqueueEdgeEvent(tx, saleBranchId, 'STOCK_MOVEMENT_CREATED', { movement }, undefined, req.actor);
           }
         }
       }
@@ -2839,14 +2953,14 @@ apiRouter.post('/sales/:id/refund', requireAuth, requirePermission('pos.refund')
       await enqueueEdgeEvent(tx, saleBranchId, 'SALE_REFUNDED', {
         sale: updatedSale,
         items: refreshedItems.map((item, itemIndex) => ({ itemIndex, refundedQty: item.refundedQty })),
-      });
+      }, undefined, req.actor);
     });
 
     await writeAuditLog({
       branchId: saleBranchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'REFUND_SALE',
       entityType: 'SALE',
       entityId: id,
@@ -2867,7 +2981,7 @@ apiRouter.post('/sales/:id/refund', requireAuth, requirePermission('pos.refund')
 
 apiRouter.get('/dashboard', requireAuth, requirePermission('finance.view'), async (req: AuthRequest, res) => {
   try {
-    const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+    const scope = await resolveBranchScope(req.actor!, req.query.branchId);
     const salesBranchCond = branchCondition(sales.branchId, scope);
     const incomeBranchCond = branchCondition(incomeRecords.branchId, scope);
     const expenseBranchCond = branchCondition(expenses.branchId, scope);
@@ -3037,7 +3151,7 @@ apiRouter.get('/dashboard', requireAuth, requirePermission('finance.view'), asyn
 
 apiRouter.get('/finance/summary', requireAuth, requirePermission('finance.view'), async (req: AuthRequest, res) => {
   try {
-    const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+    const scope = await resolveBranchScope(req.actor!, req.query.branchId);
     const salesBranchCond = branchCondition(sales.branchId, scope);
     const incomeBranchCond = branchCondition(incomeRecords.branchId, scope);
     const expenseBranchCond = branchCondition(expenses.branchId, scope);
@@ -3172,7 +3286,7 @@ apiRouter.get('/finance/summary', requireAuth, requirePermission('finance.view')
 
 apiRouter.get('/finance/expenses', requireAuth, requirePermission('finance.view'), async (req: AuthRequest, res) => {
   try {
-    const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+    const scope = await resolveBranchScope(req.actor!, req.query.branchId);
     const bCond = branchCondition(expenses.branchId, scope);
     const conditions = [];
     if (bCond) conditions.push(bCond);
@@ -3213,7 +3327,7 @@ apiRouter.get('/finance/expenses', requireAuth, requirePermission('finance.view'
 
 apiRouter.get('/finance/income', requireAuth, requirePermission('finance.view'), async (req: AuthRequest, res) => {
   try {
-    const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+    const scope = await resolveBranchScope(req.actor!, req.query.branchId);
     const bCond = branchCondition(incomeRecords.branchId, scope);
     const conditions = [];
     if (bCond) conditions.push(bCond);
@@ -3254,7 +3368,7 @@ apiRouter.get('/finance/income', requireAuth, requirePermission('finance.view'),
 
 apiRouter.post('/finance/income', requireAuth, requirePermission('finance.manage'), async (req: AuthRequest, res) => {
   try {
-    const branchId = await resolveWriteBranchId(req.authUser!, req.body?.branchId);
+    const branchId = await resolveWriteBranchId(req.actor!, req.body?.branchId);
     const { categoryId, incomeDate, sourceType, description, amount, paymentMethod } = req.body || {};
     const numAmount = Math.round(Number(amount) || 0);
     if (numAmount <= 0 || !description) {
@@ -3264,7 +3378,7 @@ apiRouter.post('/finance/income', requireAuth, requirePermission('finance.manage
       const [income] = await tx.insert(incomeRecords).values({
         branchId,
         categoryId: categoryId ? Number(categoryId) : null,
-        userId: req.authUser?.id,
+        userId: req.actor?.id,
         transactionRef: `INC-${Date.now().toString().slice(-6)}`,
         incomeDate: String(incomeDate || new Date().toISOString().slice(0, 10)),
         sourceType: sourceType === 'OTHER' ? 'OTHER' : 'MANUAL',
@@ -3272,15 +3386,15 @@ apiRouter.post('/finance/income', requireAuth, requirePermission('finance.manage
         amount: numAmount,
         paymentMethod: String(paymentMethod || 'TUNAI').toUpperCase(),
       }).returning();
-      await enqueueEdgeEvent(tx, branchId, 'INCOME_CREATED', { income });
+      await enqueueEdgeEvent(tx, branchId, 'INCOME_CREATED', { income }, undefined, req.actor);
       return income;
     });
 
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'CREATE_INCOME',
       entityType: 'INCOME',
       entityId: created.id,
@@ -3295,7 +3409,7 @@ apiRouter.post('/finance/income', requireAuth, requirePermission('finance.manage
 
 apiRouter.post('/finance/expenses', requireAuth, requirePermission('finance.manage'), async (req: AuthRequest, res) => {
   try {
-    const branchId = await resolveWriteBranchId(req.authUser!, req.body?.branchId);
+    const branchId = await resolveWriteBranchId(req.actor!, req.body?.branchId);
     const { categoryId, expenseDate, title, description, amount, paymentMethod, attachmentName, attachmentDataUrl } =
       req.body || {};
     const numAmount = Math.round(Number(amount) || 0);
@@ -3315,7 +3429,7 @@ apiRouter.post('/finance/expenses', requireAuth, requirePermission('finance.mana
       const [expense] = await tx.insert(expenses).values({
         branchId,
         categoryId: categoryId ? Number(categoryId) : null,
-        userId: req.authUser?.id,
+        userId: req.actor?.id,
         expenseDate: String(expenseDate || new Date().toISOString().slice(0, 10)),
         title: String(title).trim(),
         description: String(description || '').trim(),
@@ -3328,15 +3442,15 @@ apiRouter.post('/finance/expenses', requireAuth, requirePermission('finance.mana
             ? attachmentDataUrl.slice(0, 500000)
             : '',
       }).returning();
-      await enqueueEdgeEvent(tx, branchId, 'EXPENSE_CREATED', { expense });
+      await enqueueEdgeEvent(tx, branchId, 'EXPENSE_CREATED', { expense }, undefined, req.actor);
       return expense;
     });
 
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'CREATE_EXPENSE',
       entityType: 'EXPENSE',
       entityId: created.id,
@@ -3358,16 +3472,16 @@ apiRouter.delete('/finance/expenses/:id', requireAuth, requirePermission('financ
     const [existing] = await db.select().from(expenses).where(eq(expenses.id, id)).limit(1);
     if (!existing) return res.status(404).json({ error: 'Data pengeluaran tidak ditemukan.' });
 
-    if (req.authUser!.roleCode !== 'OWNER' && existing.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && existing.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Akses ditolak: Anda tidak dapat menghapus pengeluaran cabang lain.' });
     }
 
     await db.delete(expenses).where(eq(expenses.id, id));
     await writeAuditLog({
       branchId: existing.branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'DELETE_EXPENSE',
       entityType: 'EXPENSE',
       entityId: id,
@@ -3388,7 +3502,7 @@ apiRouter.delete('/finance/income/:id', requireAuth, requirePermission('finance.
     const [existing] = await db.select().from(incomeRecords).where(eq(incomeRecords.id, id)).limit(1);
     if (!existing) return res.status(404).json({ error: 'Data pemasukan tidak ditemukan.' });
 
-    if (req.authUser!.roleCode !== 'OWNER' && existing.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && existing.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Akses ditolak: Anda tidak dapat menghapus pemasukan cabang lain.' });
     }
     if (existing.sourceType === 'SALE') {
@@ -3408,9 +3522,9 @@ apiRouter.delete('/finance/income/:id', requireAuth, requirePermission('finance.
 apiRouter.get('/users', requireAuth, requirePermission('users.manage'), async (req: AuthRequest, res) => {
   try {
     const scope = await resolveBranchScope(
-      req.authUser!,
-      req.authUser!.roleCode === 'OWNER'
-        ? (req.query.allBranches === '1' ? 'ALL' : req.query.branchId ?? req.authUser!.branchId)
+      req.actor!,
+      req.actor!.roleCode === 'OWNER'
+        ? (req.query.allBranches === '1' ? 'ALL' : req.query.branchId ?? req.actor!.branchId)
         : undefined
     );
     const uCond = branchCondition(users.branchId, scope);
@@ -3466,11 +3580,11 @@ apiRouter.post('/users', requireAuth, requirePermission('users.manage'), async (
     if (!targetRole) {
       return res.status(400).json({ error: 'Peran pengguna tidak valid.' });
     }
-    if (targetRole.code === 'OWNER' && req.authUser!.roleCode !== 'OWNER') {
+    if (targetRole.code === 'OWNER' && req.actor!.roleCode !== 'OWNER') {
       return res.status(403).json({ error: 'Hanya Owner yang dapat membuat akun Owner lain.' });
     }
 
-    const assignedBranchId = await resolveWriteBranchId(req.authUser!, reqBranchId);
+    const assignedBranchId = await resolveWriteBranchId(req.actor!, reqBranchId);
 
     const cleanEmail = String(email).trim().toLowerCase();
     const cleanUsername = String(username || cleanEmail.split('@')[0]).trim().toLowerCase();
@@ -3497,9 +3611,9 @@ apiRouter.post('/users', requireAuth, requirePermission('users.manage'), async (
 
     await writeAuditLog({
       branchId: assignedBranchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'CREATE_USER',
       entityType: 'USER',
       entityId: created.id,
@@ -3524,7 +3638,7 @@ apiRouter.put('/users/:id', requireAuth, requirePermission('users.manage'), asyn
     const [existing] = await db.select().from(users).where(eq(users.id, id)).limit(1);
     if (!existing) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
 
-    if (req.authUser!.roleCode !== 'OWNER' && existing.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && existing.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Akses ditolak: Anda tidak dapat mengelola pengguna cabang lain.' });
     }
 
@@ -3532,7 +3646,7 @@ apiRouter.put('/users/:id', requireAuth, requirePermission('users.manage'), asyn
       ? await db.select().from(roles).where(eq(roles.id, Number(roleId))).limit(1)
       : [null];
 
-    if (targetRole?.code === 'OWNER' && req.authUser!.roleCode !== 'OWNER') {
+    if (targetRole?.code === 'OWNER' && req.actor!.roleCode !== 'OWNER') {
       return res.status(403).json({ error: 'Hanya Owner yang dapat menetapkan peran Owner.' });
     }
 
@@ -3559,9 +3673,9 @@ apiRouter.put('/users/:id', requireAuth, requirePermission('users.manage'), asyn
 
     await writeAuditLog({
       branchId: existing.branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'UPDATE_USER',
       entityType: 'USER',
       entityId: id,
@@ -3576,7 +3690,7 @@ apiRouter.put('/users/:id', requireAuth, requirePermission('users.manage'), asyn
 
 apiRouter.put('/roles/:roleId/permissions', requireAuth, requirePermission('users.manage'), async (req: AuthRequest, res) => {
   try {
-    if (req.authUser!.roleCode !== 'OWNER') {
+    if (req.actor!.roleCode !== 'OWNER') {
       return res.status(403).json({ error: 'Hanya Owner yang dapat mengubah matriks hak akses peran.' });
     }
     const roleId = Number(req.params.roleId);
@@ -3600,10 +3714,10 @@ apiRouter.put('/roles/:roleId/permissions', requireAuth, requirePermission('user
       });
 
     await writeAuditLog({
-      branchId: req.authUser!.branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      branchId: req.actor!.branchId,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'UPDATE_ROLE_PERMISSION',
       entityType: 'ROLE',
       entityId: roleId,
@@ -3618,7 +3732,7 @@ apiRouter.put('/roles/:roleId/permissions', requireAuth, requirePermission('user
 
 apiRouter.get('/audit-logs', requireAuth, requirePermission('audit.view'), async (req: AuthRequest, res) => {
   try {
-    const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+    const scope = await resolveBranchScope(req.actor!, req.query.branchId);
     const page = Math.max(1, Number(req.query.page) || 1);
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
 
@@ -3674,7 +3788,7 @@ apiRouter.get('/catalog/attributes', requireAuth, async (_req, res) => {
 
 apiRouter.post('/catalog/attributes', requireAuth, requirePermission('catalog.manage'), async (req: AuthRequest, res) => {
   try {
-    if (req.authUser!.roleCode !== 'OWNER' && req.authUser!.roleCode !== 'ADMINISTRATOR') {
+    if (req.actor!.roleCode !== 'OWNER' && req.actor!.roleCode !== 'ADMINISTRATOR') {
       return res.status(403).json({ error: 'Hanya Owner atau Administrator yang dapat mengelola atribut katalog.' });
     }
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
@@ -3701,7 +3815,7 @@ apiRouter.post('/catalog/attributes', requireAuth, requirePermission('catalog.ma
 
 apiRouter.put('/categories/:id/config', requireAuth, requirePermission('settings.manage'), async (req: AuthRequest, res) => {
   try {
-    if (req.authUser!.roleCode !== 'OWNER' && req.authUser!.roleCode !== 'ADMINISTRATOR') {
+    if (req.actor!.roleCode !== 'OWNER' && req.actor!.roleCode !== 'ADMINISTRATOR') {
       return res.status(403).json({ error: 'Hanya Owner atau Administrator yang dapat mengubah konfigurasi kategori.' });
     }
     const id = Number(req.params.id);
@@ -3725,7 +3839,7 @@ apiRouter.put('/categories/:id/config', requireAuth, requirePermission('settings
 
 apiRouter.put('/products/:id/branch-prices', requireAuth, requirePermission('catalog.manage'), async (req: AuthRequest, res) => {
   try {
-    if (req.authUser!.roleCode !== 'OWNER' && req.authUser!.roleCode !== 'ADMINISTRATOR') {
+    if (req.actor!.roleCode !== 'OWNER' && req.actor!.roleCode !== 'ADMINISTRATOR') {
       return res.status(403).json({ error: 'Hanya Owner atau Administrator yang dapat mengatur harga cabang.' });
     }
     const productId = Number(req.params.id);
@@ -3793,7 +3907,7 @@ apiRouter.post('/products/:id/images', requireAuth, requirePermission('catalog.m
     const productId = Number(req.params.id);
     const [product] = await db.select().from(products).where(eq(products.id, productId)).limit(1);
     if (!product) return res.status(404).json({ error: 'Produk tidak ditemukan.' });
-    if (req.authUser!.roleCode !== 'OWNER' && product.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && product.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Gambar produk cabang lain tidak dapat diubah.' });
     }
     if (!req.body?.dataUrl || typeof req.body.dataUrl !== 'string') {
@@ -3870,7 +3984,7 @@ apiRouter.delete('/products/:id/images/:imageId', requireAuth, requirePermission
     const productId = Number(req.params.id);
     const [product] = await db.select().from(products).where(eq(products.id, productId)).limit(1);
     if (!product) return res.status(404).json({ error: 'Produk tidak ditemukan.' });
-    if (req.authUser!.roleCode !== 'OWNER' && product.branchId !== req.authUser!.assignedBranchId) {
+    if (req.actor!.roleCode !== 'OWNER' && product.branchId !== req.actor!.assignedBranchId) {
       return res.status(403).json({ error: 'Gambar produk cabang lain tidak dapat dihapus.' });
     }
     const [image] = await db.select().from(productImages)
@@ -3911,7 +4025,7 @@ apiRouter.delete('/products/:id/images/:imageId', requireAuth, requirePermission
 // ---------------------------------------------------------------------------
 
 function isOwner(req: AuthRequest): boolean {
-  return req.authUser?.roleCode === 'OWNER';
+  return req.actor?.roleCode === 'OWNER';
 }
 
 function normalizeEdgeNodeId(value: unknown): string | null {
@@ -3930,13 +4044,19 @@ async function authenticateEdgeNode(req: Request) {
   return node;
 }
 
-apiRouter.get('/sync/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    mode: process.env.EDGE_BRANCH_ID ? 'EDGE' : 'CLOUD',
-    branchId: process.env.EDGE_BRANCH_ID ? Number(process.env.EDGE_BRANCH_ID) : null,
-    nodeId: process.env.EDGE_NODE_ID || null,
-  });
+apiRouter.get('/sync/health', async (_req, res) => {
+  try {
+    const hasEdgeBranchConfig = Boolean(process.env.BRANCH_ID?.trim() || process.env.EDGE_BRANCH_ID?.trim());
+    const edgeDeployment = hasEdgeBranchConfig ? await resolveEdgeDeploymentIds() : null;
+    return res.json({
+      status: 'ok',
+      mode: edgeDeployment ? 'EDGE' : 'CLOUD',
+      branchId: edgeDeployment?.branchId ?? null,
+      nodeId: process.env.EDGE_NODE_ID || null,
+    });
+  } catch (err) {
+    return sanitizeError(res, 503, 'Konfigurasi Edge tidak valid.', err);
+  }
 });
 
 apiRouter.get('/edge-nodes', requireAuth, requirePermission('settings.manage'), async (req: AuthRequest, res) => {
@@ -3947,6 +4067,8 @@ apiRouter.get('/edge-nodes', requireAuth, requirePermission('settings.manage'), 
         nodeId: edgeNodes.nodeId,
         branchId: edgeNodes.branchId,
         branchName: branches.name,
+        branchPublicId: branches.publicId,
+        businessPublicId: businesses.publicId,
         name: edgeNodes.name,
         isActive: edgeNodes.isActive,
         lastSeenAt: edgeNodes.lastSeenAt,
@@ -3955,6 +4077,7 @@ apiRouter.get('/edge-nodes', requireAuth, requirePermission('settings.manage'), 
       })
       .from(edgeNodes)
       .innerJoin(branches, eq(edgeNodes.branchId, branches.id))
+      .innerJoin(businesses, eq(edgeNodes.businessId, businesses.id))
       .orderBy(desc(edgeNodes.createdAt));
     return res.json({ nodes: rows });
   } catch (err) {
@@ -3974,7 +4097,18 @@ apiRouter.post('/edge-nodes', requireAuth, requirePermission('settings.manage'),
         error: 'nodeId (3–64 karakter), cabang, nama, dan secret minimal 32 karakter wajib valid.',
       });
     }
-    const [branch] = await db.select({ id: branches.id, businessId: branches.businessId, isActive: branches.isActive }).from(branches).where(eq(branches.id, branchId)).limit(1);
+    const [branch] = await db
+      .select({
+        id: branches.id,
+        businessId: branches.businessId,
+        branchPublicId: branches.publicId,
+        businessPublicId: businesses.publicId,
+        isActive: branches.isActive,
+      })
+      .from(branches)
+      .innerJoin(businesses, eq(branches.businessId, businesses.id))
+      .where(eq(branches.id, branchId))
+      .limit(1);
     if (!branch || !branch.isActive) return res.status(404).json({ error: 'Cabang Edge Node tidak ditemukan atau tidak aktif.' });
 
     const [node] = await db
@@ -3983,15 +4117,22 @@ apiRouter.post('/edge-nodes', requireAuth, requirePermission('settings.manage'),
       .returning({ nodeId: edgeNodes.nodeId, branchId: edgeNodes.branchId, name: edgeNodes.name, createdAt: edgeNodes.createdAt });
     await writeAuditLog({
       branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'EDGE_NODE_REGISTERED',
       entityType: 'EDGE_NODE',
       entityId: nodeId,
       summary: `Edge Node ${name} (${nodeId}) didaftarkan untuk cabang #${branchId}.`,
     });
-    return res.status(201).json({ node });
+    return res.status(201).json({
+      node,
+      edgeConfig: {
+        BUSINESS_ID: branch.businessPublicId,
+        BRANCH_ID: branch.branchPublicId,
+        EDGE_NODE_ID: nodeId,
+      },
+    });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : '';
     if (message.includes('unique')) return res.status(409).json({ error: 'nodeId Edge Node sudah terdaftar.' });
@@ -4012,9 +4153,9 @@ apiRouter.post('/edge-nodes/:nodeId/revoke', requireAuth, requirePermission('set
     if (!node) return res.status(404).json({ error: 'Edge Node tidak ditemukan.' });
     await writeAuditLog({
       branchId: node.branchId,
-      userId: req.authUser?.id,
-      userName: req.authUser?.name,
-      userRole: req.authUser?.roleCode,
+      userId: req.actor?.id,
+      userName: req.actor?.name,
+      userRole: req.actor?.roleCode,
       action: 'EDGE_NODE_REVOKED',
       entityType: 'EDGE_NODE',
       entityId: node.nodeId,
@@ -4392,9 +4533,9 @@ apiRouter.get('/sync/v1/snapshot', async (req, res) => {
   }
 });
 
-apiRouter.get('/sync/status', requireAuth, async (req: AuthRequest, res) => {
+apiRouter.get('/sync/status', requireAuth, requireUserAccount, async (req: AuthRequest, res) => {
   try {
-    const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+    const scope = await resolveBranchScope(req.actor!, req.query.branchId);
     const branchFilter = branchCondition(syncInbox.branchId, scope);
     const [inboxEvents, outboxEvents, nodes, devices, cursors, conflicts] = await Promise.all([
       db.select().from(syncInbox).where(branchFilter).orderBy(desc(syncInbox.receivedAt)).limit(500),
@@ -4447,9 +4588,9 @@ apiRouter.get('/sync/status', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-apiRouter.get('/sync/outbox', requireAuth, async (req: AuthRequest, res) => {
+apiRouter.get('/sync/outbox', requireAuth, requireUserAccount, async (req: AuthRequest, res) => {
   try {
-    const scope = await resolveBranchScope(req.authUser!, req.query.branchId);
+    const scope = await resolveBranchScope(req.actor!, req.query.branchId);
     const whereCond = branchCondition(syncOutbox.branchId, scope);
     const rows = await db
       .select()
@@ -4463,9 +4604,9 @@ apiRouter.get('/sync/outbox', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-apiRouter.post('/sync/outbox/:mutationId/ack', requireAuth, async (req: AuthRequest, res) => {
+apiRouter.post('/sync/outbox/:mutationId/ack', requireAuth, requireUserAccount, async (req: AuthRequest, res) => {
   try {
-    const scope = await resolveBranchScope(req.authUser!, req.body?.branchId);
+    const scope = await resolveBranchScope(req.actor!, req.body?.branchId);
     const [event] = await db
       .select()
       .from(syncOutbox)

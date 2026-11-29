@@ -1,13 +1,15 @@
 import { NextFunction, Request, Response } from 'express';
 import { and, eq, gt, isNull } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { branches, permissions, rolePermissions, roles, sessions, users } from '../db/schema.ts';
+import { branches, businesses, permissions, rolePermissions, roles, sessions, users } from '../db/schema.ts';
 import { generateOpaqueSessionToken, hashSessionToken } from '../lib/security.ts';
+import { getAuthMode, getDirectAccessConfig, isUuid } from '../lib/accessMode.ts';
 
 export const SESSION_COOKIE_NAME = 'kasirkita_session';
 export const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days persistent POS shift/device session
 
 export interface AuthenticatedUser {
+  kind?: 'user';
   id: number;
   name: string;
   email: string;
@@ -21,10 +23,97 @@ export interface AuthenticatedUser {
   permissions: string[];
 }
 
+export interface DeviceAccessActor {
+  kind: 'device';
+  id: null;
+  name: string;
+  email: '';
+  username: null;
+  roleId: null;
+  roleCode: 'DEVICE';
+  roleName: 'Perangkat lokal';
+  assignedBranchId: number;
+  branchId: number;
+  branchName: string;
+  branchCode: string;
+  permissions: string[];
+  deviceId: string;
+  deviceName: string;
+  deviceType: string;
+  edgeNodeId: string;
+}
+
+export type RequestActor = AuthenticatedUser | DeviceAccessActor;
+
 export interface AuthRequest extends Request {
-  authUser?: AuthenticatedUser;
+  actor?: RequestActor;
   sessionId?: number;
   sessionTokenRaw?: string;
+}
+
+const DEVICE_ACCESS_PERMISSIONS = [
+  'pos.sell',
+  'pos.edit_price',
+  'pos.discount',
+  'pos.void_sale',
+  'pos.refund',
+  'catalog.view',
+  'catalog.manage',
+  'stock.adjust',
+  'finance.view',
+  'finance.manage',
+];
+
+export function isDeviceActor(actor: RequestActor | undefined): actor is DeviceAccessActor {
+  return actor?.kind === 'device';
+}
+
+export async function resolveDeviceAccessActor(req: Request): Promise<DeviceAccessActor | null> {
+  const config = getDirectAccessConfig();
+  if (!config) return null;
+
+  const deviceId = String(req.headers['x-pos-device-id'] || '').trim().toLowerCase();
+  if (!isUuid(deviceId)) return null;
+
+  const [branch] = await db
+    .select({ id: branches.id, name: branches.name, code: branches.code })
+    .from(branches)
+    .innerJoin(businesses, eq(branches.businessId, businesses.id))
+    .where(and(
+      eq(branches.publicId, config.branchPublicId),
+      eq(businesses.publicId, config.businessPublicId),
+      eq(branches.isActive, true),
+      eq(businesses.isActive, true)
+    ))
+    .limit(1);
+  if (!branch) return null;
+
+  const deviceTypeValue = String(req.headers['x-pos-device-type'] || 'UNKNOWN').trim().toUpperCase();
+  const deviceType = ['ANDROID', 'IOS', 'WINDOWS', 'MACOS', 'LINUX', 'OTHER', 'UNKNOWN'].includes(deviceTypeValue)
+    ? deviceTypeValue
+    : 'OTHER';
+  const rawDeviceName = String(req.headers['x-pos-device-name'] || '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  const deviceName = (rawDeviceName || `POS-${branch.code}-${deviceId.slice(0, 4).toUpperCase()}`).slice(0, 80);
+
+  return {
+    kind: 'device',
+    id: null,
+    name: deviceName,
+    email: '',
+    username: null,
+    roleId: null,
+    roleCode: 'DEVICE',
+    roleName: 'Perangkat lokal',
+    assignedBranchId: branch.id,
+    branchId: branch.id,
+    branchName: branch.name,
+    branchCode: branch.code,
+    permissions: DEVICE_ACCESS_PERMISSIONS,
+    deviceId,
+    deviceName,
+    deviceType,
+    edgeNodeId: config.edgeNodeId,
+  };
 }
 
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -201,6 +290,15 @@ export function isSameOriginOrCustomHeader(req: Request): boolean {
 
 export const requireAuth = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
+    if (getAuthMode() === 'disabled') {
+      const deviceActor = await resolveDeviceAccessActor(req);
+      if (!deviceActor) {
+        return res.status(403).json({ error: 'Identitas perangkat atau cabang Edge tidak valid.' });
+      }
+      req.actor = deviceActor;
+      return next();
+    }
+
     const { rawToken, viaCookie } = extractSessionToken(req);
     if (!rawToken) {
       return res.status(401).json({ error: 'Sesi tidak ditemukan. Silakan masuk terlebih dahulu.' });
@@ -236,7 +334,7 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       return res.status(403).json({ error: 'Akun Anda tidak aktif atau tidak ditemukan.' });
     }
 
-    req.authUser = authUser;
+    req.actor = authUser;
     req.sessionId = sessionRow.id;
     req.sessionTokenRaw = rawToken;
     return next();
@@ -248,10 +346,15 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
 
 export const requirePermission = (permCode: string) => {
   return (req: AuthRequest, res: Response, next: NextFunction) => {
-    if (!req.authUser) {
+    if (!req.actor) {
       return res.status(401).json({ error: 'Belum terautentikasi.' });
     }
-    if (req.authUser.roleCode === 'OWNER' || req.authUser.permissions.includes(permCode)) {
+    if (
+      req.actor.roleCode === 'OWNER' ||
+      (isDeviceActor(req.actor)
+        ? DEVICE_ACCESS_PERMISSIONS.includes(permCode)
+        : req.actor.permissions.includes(permCode))
+    ) {
       return next();
     }
     return res.status(403).json({
@@ -262,12 +365,14 @@ export const requirePermission = (permCode: string) => {
 
 export const requireAnyPermission = (permCodes: string[]) => {
   return (req: AuthRequest, res: Response, next: NextFunction) => {
-    if (!req.authUser) {
+    if (!req.actor) {
       return res.status(401).json({ error: 'Belum terautentikasi.' });
     }
     if (
-      req.authUser.roleCode === 'OWNER' ||
-      permCodes.some((code) => req.authUser!.permissions.includes(code))
+      req.actor.roleCode === 'OWNER' ||
+      (isDeviceActor(req.actor)
+        ? permCodes.some((code) => DEVICE_ACCESS_PERMISSIONS.includes(code))
+        : permCodes.some((code) => req.actor!.permissions.includes(code)))
     ) {
       return next();
     }
@@ -275,4 +380,18 @@ export const requireAnyPermission = (permCodes: string[]) => {
       error: 'Akses ditolak. Hak akses tidak mencukupi.',
     });
   };
+};
+
+export const requireEnabledAuth = (_req: Request, res: Response, next: NextFunction) => {
+  if (getAuthMode() === 'disabled') {
+    return res.status(404).json({ error: 'Autentikasi pengguna dinonaktifkan pada Edge mode.' });
+  }
+  return next();
+};
+
+export const requireUserAccount = (req: AuthRequest, res: Response, next: NextFunction) => {
+  if (!req.actor || isDeviceActor(req.actor)) {
+    return res.status(403).json({ error: 'Fungsi ini memerlukan akun pengguna yang terautentikasi.' });
+  }
+  return next();
 };

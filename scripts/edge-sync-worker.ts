@@ -1,18 +1,19 @@
 import 'dotenv/config';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../src/db/index.ts';
+import { resolveEdgeDeploymentIds } from '../src/lib/edgeDeployment.ts';
 import { syncOutbox } from '../src/db/schema.ts';
 
 const cloudEndpoint = process.env.CLOUD_SYNC_ENDPOINT?.trim();
 const secret = process.env.EDGE_SYNC_SECRET?.trim();
-const branchId = Number(process.env.EDGE_BRANCH_ID);
 const edgeNodeId = (process.env.EDGE_NODE_ID || '').trim().toLowerCase();
 
-if (!cloudEndpoint || !secret || !edgeNodeId || !Number.isInteger(branchId) || branchId <= 0) {
-  console.error('Konfigurasi EDGE_NODE_ID, EDGE_BRANCH_ID, CLOUD_SYNC_ENDPOINT, dan EDGE_SYNC_SECRET wajib diisi.');
+if (!cloudEndpoint || !secret || !/^[a-z0-9][a-z0-9_-]{2,63}$/.test(edgeNodeId)) {
+  console.error('Konfigurasi EDGE_NODE_ID, CLOUD_SYNC_ENDPOINT, dan EDGE_SYNC_SECRET wajib valid.');
   process.exit(1);
 }
 
+const { branchId } = await resolveEdgeDeploymentIds();
 const cloudEndpointUrl = cloudEndpoint;
 const edgeSyncSecret = secret;
 
