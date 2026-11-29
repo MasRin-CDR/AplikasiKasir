@@ -673,6 +673,8 @@ const App = (() => {
   // ---------------------------------------------------------------------------
   const Auth = {
     initialOwnerClaimAllowed: false,
+    magicLinkEnabled: false,
+    magicOwnerBootstrapEnabled: false,
 
     async bootstrap() {
       await Offline.loadQueue();
@@ -683,10 +685,14 @@ const App = (() => {
         if (status.authenticated && status.user) {
           await Auth.onLoginSuccess(status.user, status.settings);
         } else {
-          Auth.showAuthScreen(Boolean(status.needsInitialSetup));
+          Auth.showAuthScreen(
+            Boolean(status.needsInitialSetup),
+            Boolean(status.magicLinkEnabled),
+            Boolean(status.magicOwnerBootstrapEnabled)
+          );
         }
       } catch {
-        Auth.showAuthScreen(false);
+        Auth.showAuthScreen(false, false, false);
       } finally {
         loader.classList.add('hidden');
       }
@@ -706,11 +712,13 @@ const App = (() => {
       }
     },
 
-    showAuthScreen(allowClaim) {
+    showAuthScreen(allowClaim, magicLinkEnabled = false, magicOwnerBootstrapEnabled = false) {
       state.user = null;
       document.getElementById('app-shell').classList.add('hidden');
       document.getElementById('auth-screen').classList.remove('hidden');
       Auth.initialOwnerClaimAllowed = allowClaim;
+      Auth.magicLinkEnabled = magicLinkEnabled;
+      Auth.magicOwnerBootstrapEnabled = magicOwnerBootstrapEnabled;
       document.getElementById('auth-tabs').classList.remove('hidden');
       Auth.switchAuthTab(allowClaim ? 'signup' : 'login');
     },
@@ -719,18 +727,54 @@ const App = (() => {
       const loginForm = document.getElementById('login-form');
       const claimForm = document.getElementById('claim-form');
       const signupInfo = document.getElementById('signup-info');
+      const magicLinkForm = document.getElementById('magic-link-form');
+      const magicLinkNameField = document.getElementById('magic-link-name-field');
+      const magicLinkName = document.getElementById('magic-link-name');
       const btnLogin = document.getElementById('tab-btn-login');
       const btnSignup = document.getElementById('tab-btn-signup');
       const isSignup = tab === 'signup';
-      const showClaim = isSignup && Auth.initialOwnerClaimAllowed;
+      const showMagicLink = Auth.magicLinkEnabled && (!isSignup || (Auth.initialOwnerClaimAllowed && Auth.magicOwnerBootstrapEnabled));
+      const showClaim = isSignup && Auth.initialOwnerClaimAllowed && !Auth.magicOwnerBootstrapEnabled;
+      const showMagicLinkName = Auth.initialOwnerClaimAllowed && Auth.magicOwnerBootstrapEnabled;
 
       loginForm.classList.toggle('hidden', isSignup);
       claimForm.classList.toggle('hidden', !showClaim);
-      signupInfo.classList.toggle('hidden', !isSignup || showClaim);
+      signupInfo.classList.toggle('hidden', !isSignup || showClaim || showMagicLink);
+      magicLinkForm.classList.toggle('hidden', !showMagicLink);
+      magicLinkNameField.classList.toggle('hidden', !showMagicLinkName);
+      magicLinkName.required = showMagicLinkName;
       btnLogin?.classList.toggle('active', !isSignup);
       btnSignup?.classList.toggle('active', isSignup);
       btnLogin?.setAttribute('aria-selected', String(!isSignup));
       btnSignup?.setAttribute('aria-selected', String(isSignup));
+    },
+
+    async submitMagicLinkRequest(e) {
+      e.preventDefault();
+      const feedback = document.getElementById('magic-link-feedback');
+      const btn = document.getElementById('magic-link-submit-btn');
+      feedback.classList.add('hidden');
+      btn.disabled = true;
+      btn.textContent = 'Mengirim...';
+      try {
+        const result = await API.request('/api/auth/magic-link/request', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: document.getElementById('magic-link-email').value.trim(),
+            name: document.getElementById('magic-link-name').value.trim(),
+          }),
+        });
+        feedback.textContent = result.message;
+        feedback.classList.remove('hidden', 'alert-danger');
+        feedback.classList.add('alert-info');
+      } catch (err) {
+        feedback.textContent = err.message;
+        feedback.classList.remove('hidden', 'alert-info');
+        feedback.classList.add('alert-danger');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Kirim tautan masuk';
+      }
     },
 
     async submitLogin(e) {
@@ -4219,6 +4263,7 @@ const App = (() => {
   // GLOBAL EVENT DELEGATION & LIFECYCLE BINDINGS
   // ---------------------------------------------------------------------------
   function bindEvents() {
+    document.getElementById('magic-link-form')?.addEventListener('submit', Auth.submitMagicLinkRequest);
     document.getElementById('login-form')?.addEventListener('submit', Auth.submitLogin);
     document.getElementById('claim-form')?.addEventListener('submit', Auth.submitClaim);
 

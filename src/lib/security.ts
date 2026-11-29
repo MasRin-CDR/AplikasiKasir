@@ -42,6 +42,10 @@ export function hashSessionToken(rawToken: string): string {
     .digest('hex');
 }
 
+export function hashMagicLinkToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
 /**
  * Returns the value stored for an Edge node credential.  The raw secret never
  * needs to be stored in PostgreSQL and is tied to one node identifier, so a

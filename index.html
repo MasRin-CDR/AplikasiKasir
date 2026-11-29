@@ -82,10 +82,29 @@
             </button>
           </div>
 
+          <form id="magic-link-form" class="auth-form hidden" autocomplete="on">
+            <h2 class="auth-form-title">Masuk dengan tautan email</h2>
+            <p class="auth-form-sub">
+              Kami akan mengirim tautan sekali pakai yang berlaku 15 menit ke email akun terdaftar.
+            </p>
+            <div id="magic-link-name-field" class="field hidden">
+              <label for="magic-link-name">Nama lengkap Owner utama</label>
+              <input id="magic-link-name" name="name" type="text" minlength="2" autocomplete="name" placeholder="Nama Pemilik Usaha" />
+            </div>
+            <div class="field">
+              <label for="magic-link-email">Email akun</label>
+              <input id="magic-link-email" name="email" type="email" required maxlength="160" autocomplete="email" placeholder="nama@contoh.com" />
+            </div>
+            <div id="magic-link-feedback" class="alert hidden" role="status" aria-live="polite"></div>
+            <button type="submit" id="magic-link-submit-btn" class="btn btn-primary btn-block btn-lg">
+              Kirim tautan masuk
+            </button>
+          </form>
+
           <!-- LOGIN FORM -->
           <form id="login-form" class="auth-form" autocomplete="on">
-            <h2 class="auth-form-title">Masuk / Sign In</h2>
-            <p class="auth-form-sub">Gunakan email atau username staf yang terdaftar.</p>
+            <h2 class="auth-form-title">Masuk dengan kata sandi</h2>
+            <p class="auth-form-sub">Alternatif untuk staf: gunakan email/username dan kata sandi terdaftar.</p>
 
             <div id="login-error" class="alert alert-danger hidden" role="alert"></div>
 
@@ -132,7 +151,7 @@
             <h2 id="signup-title" class="auth-form-title">Daftar / Sign Up</h2>
             <p class="auth-form-sub">
               Pendaftaran akun dikelola Owner/Admin untuk melindungi data usaha dan cabang.
-              Hubungi Owner/Admin agar dibuatkan akun staf; setelah terdaftar, masuk menggunakan email/username dan kata sandi.
+              Hubungi Owner/Admin agar dibuatkan akun staf; setelah terdaftar, masuk menggunakan tautan email atau kata sandi.
             </p>
             <div class="alert alert-info" role="status">
               Owner/Admin dapat membuat akun staf melalui menu <strong>Pengguna &amp; Audit</strong>.

@@ -94,3 +94,20 @@ export function createClaimOwnerRateLimiter(): RateLimitRequestHandler {
     },
   });
 }
+
+export function createMagicLinkRateLimiter(): RateLimitRequestHandler {
+  const windowMs = Number(process.env.MAGIC_LINK_RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000);
+  const max = Number(process.env.MAGIC_LINK_RATE_LIMIT_MAX || 5);
+  return rateLimit({
+    windowMs,
+    max,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    keyGenerator: (req) => getClientIp(req),
+    validate: { xForwardedForHeader: false, ip: false, keyGeneratorIpFallback: false },
+    store: createOptionalUpstashStore('rl:magic-link', windowMs),
+    message: {
+      error: 'Terlalu banyak permintaan tautan masuk. Silakan coba lagi beberapa menit.',
+    },
+  });
+}

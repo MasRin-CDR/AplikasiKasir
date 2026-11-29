@@ -5,6 +5,7 @@ import {
   getAllowedCorsOrigins,
   getSessionSecret,
   hashEdgeNodeSecret,
+  hashMagicLinkToken,
   hashPassword,
   hashSessionToken,
   LoginRateLimiter,
@@ -35,6 +36,15 @@ test('generateOpaqueSessionToken & hashSessionToken produce deterministic HMAC h
   const digest2 = hashSessionToken(token1);
   assert.equal(digest1, digest2);
   assert.notEqual(digest1, token1);
+});
+
+test('hashMagicLinkToken stores a deterministic digest instead of the usable token', () => {
+  const rawToken = generateOpaqueSessionToken();
+  const digest = hashMagicLinkToken(rawToken);
+
+  assert.match(digest, /^[a-f0-9]{64}$/);
+  assert.equal(digest, hashMagicLinkToken(rawToken));
+  assert.notEqual(digest, rawToken);
 });
 
 test('hashEdgeNodeSecret binds a credential to its individual Edge node', () => {

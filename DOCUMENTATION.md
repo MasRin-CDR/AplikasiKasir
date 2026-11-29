@@ -54,22 +54,26 @@ Tambahkan variabel berikut di **Vercel Project Settings -> Environment Variables
 - `DATABASE_URL=<pooled-postgres-url>`
 - `DIRECT_URL=<unpooled-postgres-url>`
 - `SESSION_SECRET=<string-acak-minimal-32-karakter>` (wajib; hasilkan via `openssl rand -hex 32`)
-- `ADMIN_PASSCODE=<passcode-aktivasi-owner>` (wajib sebelum Owner pertama dapat dibuat; gunakan nilai acak yang hanya diketahui admin)
+- `PRIMARY_ADMIN_EMAIL=<email-owner-utama>` (email yang diizinkan mengaktifkan Owner pertama melalui tautan email)
+- `RESEND_API_KEY=<api-key-resend>` dan `EMAIL_FROM=<nama-aplikasi@domain-terverifikasi>` (wajib untuk login tautan email; verifikasi domain pengirim di Resend)
 - `APP_BASE_URL=https://<domain-anda>.vercel.app`
 - `CORS_ALLOWED_ORIGINS=https://<domain-anda>.vercel.app`
+- `ADMIN_PASSCODE=<passcode-aktivasi-owner>` (opsional untuk fallback setup Owner manual; bukan kata sandi login dan simpan sebagai secret acak)
 - *(Opsional untuk rate-limit terdistribusi serverless)* `UPSTASH_REDIS_REST_URL` & `UPSTASH_REDIS_REST_TOKEN`
 
 ### C. Sign In & Sign Up
-- Halaman autentikasi menyediakan pilihan **Masuk / Sign In** dan **Daftar / Sign Up**.
-- Pendaftaran akun staf dikendalikan Owner/Admin melalui menu **Pengguna & Audit** setelah masuk; pendaftaran publik tidak diaktifkan.
-- Pada instalasi baru, tab Daftar menampilkan setup Owner pertama yang dilindungi `ADMIN_PASSCODE`.
+- Halaman autentikasi menyediakan **Masuk / Sign In** dengan tautan email sekali pakai 15 menit; staf juga tetap dapat menggunakan kata sandi.
+- `PRIMARY_ADMIN_EMAIL` hanya dapat menjadi Owner pertama setelah pemilik email membuka tautan verifikasi. Token disimpan dalam bentuk hash, kedaluwarsa setelah 15 menit, dan hanya dapat dipakai sekali.
+- Pendaftaran akun staf tetap dikendalikan Owner/Admin melalui menu **Pengguna & Audit**; pendaftaran publik tidak diaktifkan.
+- Tautan email menggunakan Resend. Jangan menaruh API key di source code atau mengirimkannya melalui chat.
 
 ### D. Build & Deploy Vercel
 - `vercel.json` sudah dikonfigurasi dengan:
   - `buildCommand: "npm run build"` (menjalankan `tsc --noEmit` + `node scripts/build-static.mjs` menghasilkan folder `dist/`).
   - `outputDirectory: "dist"`.
   - Routing `/api/(.*)` -> `/api/index` dan fallback SPA `/(.*)` -> `/index.html`.
-- Setelah deploy pertama, buka `/api/health` untuk memverifikasi status database, lalu aktifkan akun Owner awal pada layar aktivasi dengan `ADMIN_PASSCODE` Anda.
+- Setelah menambahkan tabel baru, jalankan `npx drizzle-kit push` memakai `DIRECT_URL`, lalu deploy.
+- Pastikan `/api/health` sehat dan variabel Resend, email Owner utama, `EMAIL_FROM`, serta `APP_BASE_URL` sudah dikonfigurasi. Pada kunjungan pertama, minta tautan masuk untuk email Owner utama dan konfirmasi tautan tersebut untuk membuat akun Owner serta sesi.
 
 ---
 

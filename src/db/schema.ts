@@ -453,6 +453,16 @@ export const sessions = pgTable('sessions', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const authMagicLinks = pgTable('auth_magic_links', {
+  id: serial('id').primaryKey(),
+  email: text('email').notNull(),
+  name: text('name').notNull().default(''),
+  tokenHash: text('token_hash').notNull().unique(),
+  expiresAt: timestamp('expires_at').notNull(),
+  usedAt: timestamp('used_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
 // 21b. Hybrid Edge-Cloud synchronization
 export const syncOutbox = pgTable('sync_outbox', {
   id: serial('id').primaryKey(),

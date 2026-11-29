@@ -1,9 +1,10 @@
 import express, { Request, Response } from 'express';
 import crypto from 'node:crypto';
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   auditLogs,
+  authMagicLinks,
   branches,
   businesses,
   businessSettings,
@@ -40,6 +41,7 @@ import {
 import { clearDemoData, ensureSystemBootstrap, seedDemoDataInternal } from '../db/seed.ts';
 import {
   hashEdgeNodeSecret,
+  hashMagicLinkToken,
   hashPassword,
   LoginRateLimiter,
   timingSafeCompare,
@@ -52,7 +54,11 @@ import {
   resolveBranchScope,
   resolveWriteBranchId,
 } from '../lib/branchScope.ts';
-import { createClaimOwnerRateLimiter, createLoginEndpointLimiter } from '../lib/rateLimit.ts';
+import {
+  createClaimOwnerRateLimiter,
+  createLoginEndpointLimiter,
+  createMagicLinkRateLimiter,
+} from '../lib/rateLimit.ts';
 import {
   AuthRequest,
   clearSessionCookie,
@@ -78,6 +84,7 @@ export const apiRouter = express.Router();
 
 const loginEndpointLimiter = createLoginEndpointLimiter();
 const claimOwnerLimiter = createClaimOwnerRateLimiter();
+const magicLinkLimiter = createMagicLinkRateLimiter();
 
 const accountLoginLimiter = new LoginRateLimiter({
   maxAttempts: 5,
@@ -176,6 +183,44 @@ async function getMainBranchDefaultSettings() {
   return rows[0]?.settings || null;
 }
 
+type MagicLinkEmailConfig = {
+  apiKey: string;
+  from: string;
+  appOrigin: string;
+};
+
+function isMagicLinkEmailConfigured(): boolean {
+  return Boolean(
+    process.env.RESEND_API_KEY?.trim() &&
+    process.env.EMAIL_FROM?.trim() &&
+    process.env.APP_BASE_URL?.trim()
+  );
+}
+
+function getMagicLinkEmailConfig(): MagicLinkEmailConfig {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const from = process.env.EMAIL_FROM?.trim();
+  const appBaseUrl = process.env.APP_BASE_URL?.trim();
+  if (!apiKey || !from || !appBaseUrl) {
+    throw new Error('RESEND_API_KEY, EMAIL_FROM, dan APP_BASE_URL wajib dikonfigurasi untuk login tautan email.');
+  }
+
+  const parsedUrl = new URL(appBaseUrl);
+  if (
+    (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') ||
+    parsedUrl.username ||
+    parsedUrl.password ||
+    parsedUrl.pathname !== '/' ||
+    parsedUrl.search ||
+    parsedUrl.hash ||
+    (process.env.NODE_ENV === 'production' && parsedUrl.protocol !== 'https:')
+  ) {
+    throw new Error('APP_BASE_URL harus berupa origin HTTPS yang valid pada production.');
+  }
+
+  return { apiKey, from, appOrigin: parsedUrl.origin };
+}
+
 // ---------------------------------------------------------------------------
 // AUTH, PERSISTENT SESSIONS & BRANCH CONTEXT
 // ---------------------------------------------------------------------------
@@ -193,6 +238,10 @@ apiRouter.get('/auth/status', async (req, res) => {
 
     const hasClaimedOwner = ownerUsers.some((u) => Boolean(u.passwordHash));
     const hasEnvPasscode = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+    const primaryAdminEmail = process.env.PRIMARY_ADMIN_EMAIL?.trim().toLowerCase() || '';
+    const hasPrimaryAdminEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(primaryAdminEmail);
+    const magicLinkEnabled = isMagicLinkEmailConfigured();
+    const magicOwnerBootstrapEnabled = hasPrimaryAdminEmail && magicLinkEnabled;
     const defaultSettings = await getMainBranchDefaultSettings();
 
     let authenticatedUser = null;
@@ -219,10 +268,11 @@ apiRouter.get('/auth/status', async (req, res) => {
       authenticated: Boolean(authenticatedUser),
       user: authenticatedUser,
       settings: authenticatedUser ? activeSettings : undefined,
-      // Provisioning is deliberately unavailable unless an administrator has
-      // configured the activation passcode on the server.
-      needsInitialSetup: !hasClaimedOwner && hasEnvPasscode,
+      // Initial setup requires either the legacy activation secret or a verified email bootstrap.
+      needsInitialSetup: !hasClaimedOwner && (hasEnvPasscode || magicOwnerBootstrapEnabled),
       hasEnvPasscode,
+      magicLinkEnabled,
+      magicOwnerBootstrapEnabled,
       storeName: activeSettings?.storeName || 'Toko Nusantara',
       appName: activeSettings?.appName || 'KasirKita POS',
       logoUrl: activeSettings?.logoUrl || '',
@@ -230,6 +280,246 @@ apiRouter.get('/auth/status', async (req, res) => {
     });
   } catch (err) {
     return sanitizeError(res, 500, 'Gagal memeriksa status sistem.', err);
+  }
+});
+
+apiRouter.post('/auth/magic-link/request', magicLinkLimiter, async (req, res) => {
+  try {
+    await ensureSystemBootstrap();
+    const body = req.body || {};
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (email.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Alamat email tidak valid.' });
+    }
+
+    let emailConfig: MagicLinkEmailConfig;
+    try {
+      emailConfig = getMagicLinkEmailConfig();
+    } catch (err) {
+      console.error('Email tautan masuk belum dikonfigurasi dengan benar.', err);
+      return res.status(503).json({ error: 'Login tautan email belum dikonfigurasi oleh administrator server.' });
+    }
+
+    const primaryAdminEmail = process.env.PRIMARY_ADMIN_EMAIL?.trim().toLowerCase();
+    const [ownerRole] = await db.select().from(roles).where(eq(roles.code, 'OWNER')).limit(1);
+    const ownerRows = ownerRole
+      ? await db.select({ passwordHash: users.passwordHash }).from(users).where(eq(users.roleId, ownerRole.id))
+      : [];
+    const hasClaimedOwner = ownerRows.some((owner) => Boolean(owner.passwordHash));
+    const isInitialOwnerRequest = !hasClaimedOwner && Boolean(primaryAdminEmail) && email === primaryAdminEmail;
+    if (isInitialOwnerRequest && name.length < 2) {
+      return res.status(400).json({ error: 'Nama Owner minimal 2 karakter.' });
+    }
+
+    const [existingUser] = await db
+      .select({ id: users.id, isActive: users.isActive })
+      .from(users)
+      .where(sql`lower(${users.email}) = ${email}`)
+      .limit(1);
+    const eligible = Boolean(existingUser?.isActive || isInitialOwnerRequest);
+    if (eligible) {
+      await db.delete(authMagicLinks).where(lt(authMagicLinks.expiresAt, new Date()));
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      await db.insert(authMagicLinks).values({
+        email,
+        name: isInitialOwnerRequest ? name : '',
+        tokenHash: hashMagicLinkToken(rawToken),
+        expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      });
+
+      try {
+        const confirmUrl = `${emailConfig.appOrigin}/api/auth/magic-link/confirm?token=${encodeURIComponent(rawToken)}`;
+        const response = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${emailConfig.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: emailConfig.from,
+            to: [email],
+            subject: 'Tautan masuk KasirKita POS',
+            text: `Gunakan tautan ini untuk masuk ke KasirKita POS. Tautan berlaku 15 menit dan hanya dapat digunakan sekali:\n\n${confirmUrl}\n\nJika Anda tidak meminta tautan ini, abaikan email ini.`,
+            html: `<p>Gunakan tombol berikut untuk masuk ke KasirKita POS. Tautan berlaku 15 menit dan hanya dapat digunakan sekali.</p><p><a href="${confirmUrl}">Lanjutkan masuk</a></p><p>Jika Anda tidak meminta tautan ini, abaikan email ini.</p>`,
+          }),
+        });
+        if (!response.ok) {
+          throw new Error(`Resend gagal mengirim email tautan masuk (HTTP ${response.status}).`);
+        }
+      } catch (err) {
+        await db
+          .update(authMagicLinks)
+          .set({ usedAt: new Date() })
+          .where(eq(authMagicLinks.tokenHash, hashMagicLinkToken(rawToken)));
+        console.error('Gagal mengirim tautan masuk melalui Resend.', err);
+        return res.status(502).json({ error: 'Email tautan masuk gagal dikirim. Periksa konfigurasi layanan email.' });
+      }
+    }
+
+    return res.json({
+      message: 'Jika email tersebut terdaftar atau merupakan email Owner utama, tautan masuk akan segera dikirim.',
+    });
+  } catch (err) {
+    return sanitizeError(res, 500, 'Gagal meminta tautan masuk.', err);
+  }
+});
+
+apiRouter.get('/auth/magic-link/confirm', (req, res) => {
+  const token = typeof req.query.token === 'string' ? req.query.token : '';
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; form-action 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    return res.status(400).type('html').send('<!doctype html><html lang="id"><meta charset="utf-8"><title>Tautan tidak valid</title><p>Tautan masuk tidak valid atau sudah kedaluwarsa. Silakan minta tautan baru.</p><a href="/">Kembali ke KasirKita POS</a></html>');
+  }
+
+  return res.type('html').send(`<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Konfirmasi masuk</title><main><h1>Konfirmasi masuk KasirKita POS</h1><p>Tautan hanya dapat digunakan sekali dan berlaku selama 15 menit.</p><form method="post" action="/api/auth/magic-link/verify?token=${token}"><button type="submit">Lanjutkan masuk</button></form></main></html>`);
+});
+
+apiRouter.post('/auth/magic-link/verify', async (req, res) => {
+  try {
+    await ensureSystemBootstrap();
+    const rawToken = typeof req.query.token === 'string' ? req.query.token : '';
+    if (!/^[a-f0-9]{64}$/.test(rawToken)) {
+      return res.status(400).type('html').send('<!doctype html><html lang="id"><meta charset="utf-8"><title>Tautan tidak valid</title><p>Tautan masuk tidak valid atau sudah kedaluwarsa. Silakan minta tautan baru.</p><a href="/">Kembali ke KasirKita POS</a></html>');
+    }
+
+    const now = new Date();
+    const account = await db.transaction(async (tx) => {
+      const [link] = await tx
+        .select()
+        .from(authMagicLinks)
+        .where(and(
+          eq(authMagicLinks.tokenHash, hashMagicLinkToken(rawToken)),
+          isNull(authMagicLinks.usedAt),
+          gt(authMagicLinks.expiresAt, now)
+        ))
+        .for('update')
+        .limit(1);
+      if (!link) return null;
+
+      const [consumed] = await tx
+        .update(authMagicLinks)
+        .set({ usedAt: now })
+        .where(and(
+          eq(authMagicLinks.id, link.id),
+          isNull(authMagicLinks.usedAt),
+          gt(authMagicLinks.expiresAt, now)
+        ))
+        .returning({ id: authMagicLinks.id });
+      if (!consumed) return null;
+
+      const [existing] = await tx
+        .select({ id: users.id, branchId: users.branchId, isActive: users.isActive, roleCode: roles.code })
+        .from(users)
+        .innerJoin(roles, eq(users.roleId, roles.id))
+        .where(sql`lower(${users.email}) = ${link.email}`)
+        .limit(1);
+      if (existing) {
+        if (!existing.isActive) return null;
+        const primaryAdminEmail = process.env.PRIMARY_ADMIN_EMAIL?.trim().toLowerCase();
+        if (existing.roleCode !== 'OWNER' && link.email === primaryAdminEmail) {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(902101)`);
+          const [ownerRole] = await tx.select().from(roles).where(eq(roles.code, 'OWNER')).limit(1);
+          const owners = ownerRole
+            ? await tx.select({ passwordHash: users.passwordHash }).from(users).where(eq(users.roleId, ownerRole.id))
+            : [];
+          if (!ownerRole || owners.some((owner) => Boolean(owner.passwordHash)) || link.name.trim().length < 2) {
+            return null;
+          }
+          const [mainBranch] = await tx
+            .select()
+            .from(branches)
+            .orderBy(desc(branches.isMain), branches.id)
+            .limit(1);
+          if (!mainBranch) return null;
+          await tx
+            .update(users)
+            .set({
+              roleId: ownerRole.id,
+              branchId: mainBranch.id,
+              passwordHash: hashPassword(crypto.randomBytes(48).toString('base64url')),
+              lastLoginAt: now,
+            })
+            .where(eq(users.id, existing.id));
+          await tx.insert(auditLogs).values({
+            branchId: mainBranch.id,
+            userId: existing.id,
+            userName: link.name.trim(),
+            userRole: 'OWNER',
+            action: 'OWNER_CLAIMED',
+            entityType: 'USER',
+            entityId: String(existing.id),
+            summary: `Aktivasi awal akun Owner melalui tautan email (${link.email})`,
+          });
+          return { id: existing.id, branchId: mainBranch.id };
+        }
+        await tx.update(users).set({ lastLoginAt: now }).where(eq(users.id, existing.id));
+        return existing;
+      }
+
+      const primaryAdminEmail = process.env.PRIMARY_ADMIN_EMAIL?.trim().toLowerCase();
+      if (!primaryAdminEmail || link.email !== primaryAdminEmail || link.name.trim().length < 2) return null;
+
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(902101)`);
+      const [ownerRole] = await tx.select().from(roles).where(eq(roles.code, 'OWNER')).limit(1);
+      const owners = ownerRole
+        ? await tx.select({ passwordHash: users.passwordHash }).from(users).where(eq(users.roleId, ownerRole.id))
+        : [];
+      if (!ownerRole || owners.some((owner) => Boolean(owner.passwordHash))) return null;
+
+      const [mainBranch] = await tx
+        .select()
+        .from(branches)
+        .orderBy(desc(branches.isMain), branches.id)
+        .limit(1);
+      if (!mainBranch) return null;
+
+      const baseUsername = link.email.split('@')[0].replace(/[^a-z0-9._-]/g, '') || 'owner';
+      const [usernameCollision] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.username, baseUsername))
+        .limit(1);
+      const username = usernameCollision
+        ? `owner-${crypto.randomBytes(4).toString('hex')}`
+        : baseUsername;
+      const [created] = await tx
+        .insert(users)
+        .values({
+          roleId: ownerRole.id,
+          branchId: mainBranch.id,
+          name: link.name.trim(),
+          email: link.email,
+          username,
+          passwordHash: hashPassword(crypto.randomBytes(48).toString('base64url')),
+          isActive: true,
+          lastLoginAt: now,
+        })
+        .returning({ id: users.id, branchId: users.branchId });
+
+      await tx.insert(auditLogs).values({
+        branchId: created.branchId,
+        userId: created.id,
+        userName: link.name.trim(),
+        userRole: 'OWNER',
+        action: 'OWNER_CLAIMED',
+        entityType: 'USER',
+        entityId: String(created.id),
+        summary: `Aktivasi awal akun Owner melalui tautan email (${link.email})`,
+      });
+      return created;
+    });
+
+    if (!account) {
+      return res.status(400).type('html').send('<!doctype html><html lang="id"><meta charset="utf-8"><title>Tautan tidak valid</title><p>Tautan masuk tidak valid, sudah digunakan, atau kedaluwarsa. Silakan minta tautan baru.</p><a href="/">Kembali ke KasirKita POS</a></html>');
+    }
+
+    await createDbSession(req, res, account);
+    return res.redirect(303, '/');
+  } catch (err) {
+    return sanitizeError(res, 500, 'Gagal memverifikasi tautan masuk.', err);
   }
 });
 
@@ -273,6 +563,10 @@ apiRouter.post('/auth/claim-owner', claimOwnerLimiter, async (req, res) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    const primaryAdminEmail = process.env.PRIMARY_ADMIN_EMAIL?.trim().toLowerCase();
+    if (primaryAdminEmail && cleanEmail !== primaryAdminEmail) {
+      return res.status(403).json({ error: 'Aktivasi awal hanya diizinkan untuk email Owner utama yang dikonfigurasi.' });
+    }
     const passwordHash = hashPassword(password);
     const username = cleanEmail.split('@')[0].replace(/[^a-z0-9._-]/g, '') || 'owner';
 
@@ -378,10 +672,7 @@ apiRouter.post('/auth/login', loginEndpointLimiter, async (req, res) => {
     }
 
     const rows = await db
-      .select({
-        user: users,
-        roleCode: roles.code,
-      })
+      .select({ user: users })
       .from(users)
       .innerJoin(roles, eq(users.roleId, roles.id))
       .where(sql`lower(${users.email}) = ${cleanId} OR lower(${users.username}) = ${cleanId}`)
@@ -403,14 +694,11 @@ apiRouter.post('/auth/login', loginEndpointLimiter, async (req, res) => {
       return res.status(403).json({ error: 'Akun Anda sedang dinonaktifkan oleh Owner.' });
     }
 
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const isEnvAdminMatch =
-      record.roleCode === 'OWNER' && Boolean(envPasscode) && timingSafeCompare(password, envPasscode);
     const isHashMatch = record.user.passwordHash
       ? verifyPassword(password, record.user.passwordHash)
       : false;
 
-    if (!isEnvAdminMatch && !isHashMatch) {
+    if (!isHashMatch) {
       ipLoginLimiter.recordFailure(clientIp);
       const resFail = accountLoginLimiter.recordFailure(accountKey);
       if (resFail.locked) {
