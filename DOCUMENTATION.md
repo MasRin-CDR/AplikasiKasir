@@ -59,7 +59,12 @@ Tambahkan variabel berikut di **Vercel Project Settings -> Environment Variables
 - `CORS_ALLOWED_ORIGINS=https://<domain-anda>.vercel.app`
 - *(Opsional untuk rate-limit terdistribusi serverless)* `UPSTASH_REDIS_REST_URL` & `UPSTASH_REDIS_REST_TOKEN`
 
-### C. Build & Deploy Vercel
+### C. Sign In & Sign Up
+- Halaman autentikasi menyediakan pilihan **Masuk / Sign In** dan **Daftar / Sign Up**.
+- Pendaftaran akun staf dikendalikan Owner/Admin melalui menu **Pengguna & Audit** setelah masuk; pendaftaran publik tidak diaktifkan.
+- Pada instalasi baru, tab Daftar menampilkan setup Owner pertama yang dilindungi `ADMIN_PASSCODE`.
+
+### D. Build & Deploy Vercel
 - `vercel.json` sudah dikonfigurasi dengan:
   - `buildCommand: "npm run build"` (menjalankan `tsc --noEmit` + `node scripts/build-static.mjs` menghasilkan folder `dist/`).
   - `outputDirectory: "dist"`.

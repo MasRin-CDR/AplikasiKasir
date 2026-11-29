@@ -672,6 +672,8 @@ const App = (() => {
   // AUTHENTICATION
   // ---------------------------------------------------------------------------
   const Auth = {
+    initialOwnerClaimAllowed: false,
+
     async bootstrap() {
       await Offline.loadQueue();
       const loader = document.getElementById('boot-loader');
@@ -708,32 +710,27 @@ const App = (() => {
       state.user = null;
       document.getElementById('app-shell').classList.add('hidden');
       document.getElementById('auth-screen').classList.remove('hidden');
-      const tabs = document.getElementById('auth-tabs');
-      if (allowClaim) {
-        tabs.classList.remove('hidden');
-        Auth.switchAuthTab('claim');
-      } else {
-        tabs.classList.add('hidden');
-        Auth.switchAuthTab('login');
-      }
+      Auth.initialOwnerClaimAllowed = allowClaim;
+      document.getElementById('auth-tabs').classList.remove('hidden');
+      Auth.switchAuthTab(allowClaim ? 'signup' : 'login');
     },
 
     switchAuthTab(tab) {
       const loginForm = document.getElementById('login-form');
       const claimForm = document.getElementById('claim-form');
+      const signupInfo = document.getElementById('signup-info');
       const btnLogin = document.getElementById('tab-btn-login');
-      const btnClaim = document.getElementById('tab-btn-claim');
-      if (tab === 'claim') {
-        loginForm.classList.add('hidden');
-        claimForm.classList.remove('hidden');
-        btnClaim?.classList.add('active');
-        btnLogin?.classList.remove('active');
-      } else {
-        claimForm.classList.add('hidden');
-        loginForm.classList.remove('hidden');
-        btnLogin?.classList.add('active');
-        btnClaim?.classList.remove('active');
-      }
+      const btnSignup = document.getElementById('tab-btn-signup');
+      const isSignup = tab === 'signup';
+      const showClaim = isSignup && Auth.initialOwnerClaimAllowed;
+
+      loginForm.classList.toggle('hidden', isSignup);
+      claimForm.classList.toggle('hidden', !showClaim);
+      signupInfo.classList.toggle('hidden', !isSignup || showClaim);
+      btnLogin?.classList.toggle('active', !isSignup);
+      btnSignup?.classList.toggle('active', isSignup);
+      btnLogin?.setAttribute('aria-selected', String(!isSignup));
+      btnSignup?.setAttribute('aria-selected', String(isSignup));
     },
 
     async submitLogin(e) {
