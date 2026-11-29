@@ -784,9 +784,7 @@ const App = (() => {
   // AUTHENTICATION
   // ---------------------------------------------------------------------------
   const Auth = {
-    initialOwnerClaimAllowed: false,
     magicLinkEnabled: false,
-    magicOwnerBootstrapEnabled: false,
 
     async bootstrap() {
       await Offline.loadQueue();
@@ -805,17 +803,13 @@ const App = (() => {
         } else if (status.authenticated && status.user) {
           await Auth.onLoginSuccess(status.user, status.settings);
         } else {
-          Auth.showAuthScreen(
-            Boolean(status.needsInitialSetup),
-            Boolean(status.magicLinkEnabled),
-            Boolean(status.magicOwnerBootstrapEnabled)
-          );
+          Auth.showAuthScreen(Boolean(status.magicLinkEnabled));
         }
       } catch (err) {
         if (directAccessDetected || err.authMode === 'disabled') {
           Auth.showDirectAccessError(err.message);
         } else {
-          Auth.showAuthScreen(false, false, false);
+          Auth.showAuthScreen(false);
         }
       } finally {
         loader.classList.add('hidden');
@@ -836,17 +830,15 @@ const App = (() => {
       }
     },
 
-    showAuthScreen(allowClaim, magicLinkEnabled = false, magicOwnerBootstrapEnabled = false) {
+    showAuthScreen(magicLinkEnabled = false) {
       state.user = null;
       state.directAccess = false;
       document.getElementById('app-shell').classList.add('hidden');
       document.getElementById('auth-screen').classList.remove('hidden');
       document.getElementById('direct-access-error')?.classList.add('hidden');
-      Auth.initialOwnerClaimAllowed = allowClaim;
       Auth.magicLinkEnabled = magicLinkEnabled;
-      Auth.magicOwnerBootstrapEnabled = magicOwnerBootstrapEnabled;
-      document.getElementById('auth-tabs').classList.remove('hidden');
-      Auth.switchAuthTab(allowClaim ? 'signup' : 'login');
+      document.getElementById('login-form')?.classList.remove('hidden');
+      document.getElementById('magic-link-form')?.classList.toggle('hidden', !magicLinkEnabled);
     },
 
     showDirectAccessError(message) {
@@ -854,42 +846,13 @@ const App = (() => {
       state.directAccess = true;
       document.getElementById('app-shell').classList.add('hidden');
       document.getElementById('auth-screen').classList.remove('hidden');
-      document.getElementById('auth-tabs')?.classList.add('hidden');
       document.getElementById('login-form')?.classList.add('hidden');
-      document.getElementById('claim-form')?.classList.add('hidden');
-      document.getElementById('signup-info')?.classList.add('hidden');
       document.getElementById('magic-link-form')?.classList.add('hidden');
       const errorBox = document.getElementById('direct-access-error');
       const errorMessage = document.getElementById('direct-access-error-message');
       if (errorMessage) errorMessage.textContent = message || 'Akses perangkat Edge tidak dapat disiapkan.';
       errorBox?.classList.remove('hidden');
       document.getElementById('direct-access-retry')?.addEventListener('click', () => location.reload(), { once: true });
-    },
-
-    switchAuthTab(tab) {
-      const loginForm = document.getElementById('login-form');
-      const claimForm = document.getElementById('claim-form');
-      const signupInfo = document.getElementById('signup-info');
-      const magicLinkForm = document.getElementById('magic-link-form');
-      const magicLinkNameField = document.getElementById('magic-link-name-field');
-      const magicLinkName = document.getElementById('magic-link-name');
-      const btnLogin = document.getElementById('tab-btn-login');
-      const btnSignup = document.getElementById('tab-btn-signup');
-      const isSignup = tab === 'signup';
-      const showMagicLink = Auth.magicLinkEnabled && (!isSignup || (Auth.initialOwnerClaimAllowed && Auth.magicOwnerBootstrapEnabled));
-      const showClaim = isSignup && Auth.initialOwnerClaimAllowed && !Auth.magicOwnerBootstrapEnabled;
-      const showMagicLinkName = Auth.initialOwnerClaimAllowed && Auth.magicOwnerBootstrapEnabled;
-
-      loginForm.classList.toggle('hidden', isSignup);
-      claimForm.classList.toggle('hidden', !showClaim);
-      signupInfo.classList.toggle('hidden', !isSignup || showClaim || showMagicLink);
-      magicLinkForm.classList.toggle('hidden', !showMagicLink);
-      magicLinkNameField.classList.toggle('hidden', !showMagicLinkName);
-      magicLinkName.required = showMagicLinkName;
-      btnLogin?.classList.toggle('active', !isSignup);
-      btnSignup?.classList.toggle('active', isSignup);
-      btnLogin?.setAttribute('aria-selected', String(!isSignup));
-      btnSignup?.setAttribute('aria-selected', String(isSignup));
     },
 
     async submitMagicLinkRequest(e) {
@@ -904,7 +867,6 @@ const App = (() => {
           method: 'POST',
           body: JSON.stringify({
             email: document.getElementById('magic-link-email').value.trim(),
-            name: document.getElementById('magic-link-name').value.trim(),
           }),
         });
         feedback.textContent = result.message;
@@ -942,35 +904,6 @@ const App = (() => {
       } finally {
         btn.disabled = false;
         btn.textContent = 'Masuk Sistem';
-      }
-    },
-
-    async submitClaim(e) {
-      e.preventDefault();
-      const errBox = document.getElementById('claim-error');
-      const btn = document.getElementById('claim-submit-btn');
-      errBox.classList.add('hidden');
-      const name = document.getElementById('claim-name').value.trim();
-      const email = document.getElementById('claim-email').value.trim();
-      const password = document.getElementById('claim-password').value;
-      const passcode = document.getElementById('claim-passcode').value;
-      btn.disabled = true;
-      btn.textContent = 'Menyiapkan Owner...';
-      try {
-        const res = await API.request('/api/auth/claim-owner', {
-          method: 'POST',
-          body: JSON.stringify({ name, email, password, passcode }),
-        });
-        document.getElementById('claim-password').value = '';
-        document.getElementById('claim-passcode').value = '';
-        await Auth.onLoginSuccess(res.user, res.settings);
-        UI.toast('Akun Owner pertama berhasil diaktifkan.');
-      } catch (err) {
-        errBox.textContent = err.message;
-        errBox.classList.remove('hidden');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Buat Akun Owner & Mulai';
       }
     },
 
@@ -1042,14 +975,14 @@ const App = (() => {
       state.cart = [];
       state.posProducts = [];
       state.ownerBranchFilter = '';
-      Auth.showAuthScreen(false);
+      Auth.showAuthScreen(Auth.magicLinkEnabled);
       UI.toast('Anda telah keluar dari sesi.');
     },
 
     handleSessionExpired() {
       state.ownerBranchFilter = '';
       UI.toast('Sesi Anda telah berakhir. Silakan masuk ulang.', 'warn');
-      Auth.showAuthScreen(false);
+      Auth.showAuthScreen(Auth.magicLinkEnabled);
     },
   };
 
@@ -4444,11 +4377,6 @@ const App = (() => {
   function bindEvents() {
     document.getElementById('magic-link-form')?.addEventListener('submit', Auth.submitMagicLinkRequest);
     document.getElementById('login-form')?.addEventListener('submit', Auth.submitLogin);
-    document.getElementById('claim-form')?.addEventListener('submit', Auth.submitClaim);
-
-    document.querySelectorAll('[data-auth-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => Auth.switchAuthTab(btn.dataset.authTab));
-    });
 
     document.querySelectorAll('[data-toggle-password]').forEach((btn) => {
       btn.addEventListener('click', () => {

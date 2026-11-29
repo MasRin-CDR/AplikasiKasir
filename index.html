@@ -73,14 +73,7 @@
         </div>
 
         <div class="auth-card">
-          <div id="auth-tabs" class="auth-tabs" role="tablist" aria-label="Autentikasi">
-            <button type="button" id="tab-btn-login" class="auth-tab active" role="tab" aria-selected="true" data-auth-tab="login">
-              Masuk / Sign In
-            </button>
-            <button type="button" id="tab-btn-signup" class="auth-tab" role="tab" aria-selected="false" data-auth-tab="signup">
-              Daftar / Sign Up
-            </button>
-          </div>
+          <h2 class="auth-form-title">Masuk / Sign In</h2>
 
           <div id="direct-access-error" class="alert alert-danger hidden" role="alert">
             <div id="direct-access-error-message"></div>
@@ -94,10 +87,6 @@
             <p class="auth-form-sub">
               Kami akan mengirim tautan sekali pakai yang berlaku 15 menit ke email akun terdaftar.
             </p>
-            <div id="magic-link-name-field" class="field hidden">
-              <label for="magic-link-name">Nama lengkap Owner utama</label>
-              <input id="magic-link-name" name="name" type="text" minlength="2" autocomplete="name" placeholder="Nama Pemilik Usaha" />
-            </div>
             <div class="field">
               <label for="magic-link-email">Email akun</label>
               <input id="magic-link-email" name="email" type="email" required maxlength="160" autocomplete="email" placeholder="nama@contoh.com" />
@@ -154,54 +143,6 @@
             </button>
           </form>
 
-          <section id="signup-info" class="auth-form hidden" aria-labelledby="signup-title">
-            <h2 id="signup-title" class="auth-form-title">Daftar / Sign Up</h2>
-            <p class="auth-form-sub">
-              Pendaftaran akun dikelola Owner/Admin untuk melindungi data usaha dan cabang.
-              Hubungi Owner/Admin agar dibuatkan akun staf; setelah terdaftar, masuk menggunakan tautan email atau kata sandi.
-            </p>
-            <div class="alert alert-info" role="status">
-              Owner/Admin dapat membuat akun staf melalui menu <strong>Pengguna &amp; Audit</strong>.
-              Registrasi publik tidak tersedia.
-            </div>
-            <button type="button" class="btn btn-primary btn-block" data-auth-tab="login">
-              Sudah punya akun? Masuk / Sign In
-            </button>
-          </section>
-
-          <!-- INITIAL OWNER CLAIM FORM -->
-          <form id="claim-form" class="auth-form hidden" autocomplete="off">
-            <h2 class="auth-form-title">Aktivasi Akun Owner Pertama</h2>
-            <p class="auth-form-sub">
-              Belum ada Owner terdaftar. Buat akun administrator utama toko Anda sekarang.
-            </p>
-
-            <div id="claim-error" class="alert alert-danger hidden" role="alert"></div>
-
-            <div class="field">
-              <label for="claim-name">Nama Lengkap Owner</label>
-              <input id="claim-name" name="name" type="text" required minlength="2" placeholder="Nama Pemilik Usaha" />
-            </div>
-
-            <div class="field">
-              <label for="claim-email">Email Owner</label>
-              <input id="claim-email" name="email" type="email" required placeholder="owner@tokoanda.id" />
-            </div>
-
-            <div class="field">
-              <label for="claim-password">Kata Sandi (min. 6 karakter)</label>
-              <input id="claim-password" name="password" type="password" required minlength="6" placeholder="Minimal 6 karakter" />
-            </div>
-
-            <div class="field">
-              <label for="claim-passcode">Kode Aktivasi Owner</label>
-              <input id="claim-passcode" name="passcode" type="password" required autocomplete="one-time-code" placeholder="Diberikan administrator server" />
-            </div>
-
-            <button type="submit" id="claim-submit-btn" class="btn btn-primary btn-block btn-lg">
-              Buat Akun Owner &amp; Mulai
-            </button>
-          </form>
         </div>
       </div>
     </section>

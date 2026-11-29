@@ -54,17 +54,16 @@ Tambahkan variabel berikut di **Vercel Project Settings -> Environment Variables
 - `DATABASE_URL=<pooled-postgres-url>`
 - `DIRECT_URL=<unpooled-postgres-url>`
 - `SESSION_SECRET=<string-acak-minimal-32-karakter>` (wajib; hasilkan via `openssl rand -hex 32`)
-- `PRIMARY_ADMIN_EMAIL=<email-owner-utama>` (email yang diizinkan mengaktifkan Owner pertama melalui tautan email)
+- `PRIMARY_ADMIN_EMAIL=<email-owner-utama>` (allowlist email untuk bootstrap Owner awal yang dikelola administrator server)
 - `RESEND_API_KEY=<api-key-resend>` dan `EMAIL_FROM=<nama-aplikasi@domain-terverifikasi>` (wajib untuk login tautan email; verifikasi domain pengirim di Resend)
 - `APP_BASE_URL=https://<domain-anda>.vercel.app`
 - `CORS_ALLOWED_ORIGINS=https://<domain-anda>.vercel.app`
-- `ADMIN_PASSCODE=<passcode-aktivasi-owner>` (opsional untuk fallback setup Owner manual; bukan kata sandi login dan simpan sebagai secret acak)
+- `ADMIN_PASSCODE=<passcode-aktivasi-owner>` (opsional untuk bootstrap Owner terproteksi; bukan kata sandi login dan simpan sebagai secret acak)
 - *(Opsional untuk rate-limit terdistribusi serverless)* `UPSTASH_REDIS_REST_URL` & `UPSTASH_REDIS_REST_TOKEN`
 
-### C. Sign In & Sign Up
-- Halaman autentikasi menyediakan **Masuk / Sign In** dengan tautan email sekali pakai 15 menit; staf juga tetap dapat menggunakan kata sandi.
-- `PRIMARY_ADMIN_EMAIL` hanya dapat menjadi Owner pertama setelah pemilik email membuka tautan verifikasi. Token disimpan dalam bentuk hash, kedaluwarsa setelah 15 menit, dan hanya dapat dipakai sekali.
-- Pendaftaran akun staf tetap dikendalikan Owner/Admin melalui menu **Pengguna & Audit**; pendaftaran publik tidak diaktifkan.
+### C. Sign In
+- Halaman autentikasi hanya menyediakan **Masuk / Sign In** dengan tautan email sekali pakai 15 menit atau kata sandi.
+- Akun staf dikelola Owner/Admin melalui menu **Pengguna & Audit**; tidak ada pendaftaran akun publik di halaman masuk.
 - Tautan email menggunakan Resend. Jangan menaruh API key di source code atau mengirimkannya melalui chat.
 
 ### D. Build & Deploy Vercel
