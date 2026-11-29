@@ -1,0 +1,44 @@
+{
+  "name": "kasirkita-pos",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "tsx server.ts",
+    "build": "tsc --noEmit && node scripts/build-static.mjs",
+    "test": "tsx --test src/**/*.test.ts",
+    "test:integration": "tsx --test tests/integration/*.test.ts",
+    "loadtest": "tsx scripts/load-test.ts",
+    "sync:edge": "tsx scripts/edge-sync-worker.ts",
+    "sync:edge-pull": "tsx scripts/edge-pull-worker.ts",
+    "sync:cloud": "tsx scripts/cloud-sync-consumer.ts",
+    "clean": "rm -rf dist server.js",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
+    "@types/cors": "^2.8.19",
+    "@types/pg": "^8.23.1",
+    "@types/qrcode": "^1.5.6",
+    "@types/ws": "^8.18.2",
+    "cors": "^2.8.6",
+    "dotenv": "^17.2.3",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
+    "express": "^4.21.2",
+    "express-rate-limit": "^8.7.5",
+    "html5-qrcode": "^2.3.8",
+    "jspdf": "^4.2.1",
+    "pg": "^8.23.1",
+    "qrcode": "^1.5.4",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2"
+  }
+}

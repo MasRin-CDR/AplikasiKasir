@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>KasirKita POS</title>
+    <meta
+      name="description"
+      content="Sistem kasir digital (Point of Sale) lengkap untuk retail, UMKM, F&B, dan toko elektronik dengan katalog varian, scan barcode/QR, laporan keuangan HPP & laba bersih, nota thermal 58mm/80mm/A4, serta dukungan offline PWA."
+    />
+    <meta property="og:title" content="KasirKita POS" />
+    <meta
+      property="og:description"
+      content="Aplikasi kasir digital modern dengan manajemen stok varian, scan barcode/QR kamera & scanner USB, laporan laba bersih HPP, serta cetak nota 58mm/80mm/A4."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#059669" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/vendor/html5-qrcode.min.js" defer></script>
+    <script src="/vendor/qrcode.min.js" defer></script>
+    <script src="/vendor/jspdf.umd.min.js" defer></script>
+    <script src="/script.js" defer></script>
+  </head>
+  <body>
+    <noscript>
+      <div class="noscript-banner">
+        KasirKita POS memerlukan JavaScript aktif untuk menjalankan kasir dan sinkronisasi data.
+      </div>
+    </noscript>
+
+    <!-- LOADING SCREEN -->
+    <div id="boot-loader" class="boot-loader" aria-live="polite">
+      <div class="boot-card">
+        <div class="boot-spinner" aria-hidden="true"></div>
+        <p class="boot-title">Memuat KasirKita POS...</p>
+        <p class="boot-sub">Menyiapkan sesi kasir &amp; sinkronisasi cabang</p>
+      </div>
+    </div>
+
+    <!-- AUTHENTICATION SCREEN -->
+    <section id="auth-screen" class="auth-screen hidden" aria-label="Masuk Sistem Kasir">
+      <div class="auth-layout">
+        <div class="auth-hero">
+          <div class="auth-brand-row">
+            <img
+              id="auth-logo-img"
+              src="/icon.svg"
+              alt="Logo Usaha"
+              class="auth-logo"
+            />
+            <div>
+              <span id="auth-app-name" class="auth-brand-badge">KasirKita POS</span>
+              <h1 id="auth-store-name" class="auth-store-title">Toko Nusantara</h1>
+            </div>
+          </div>
+          <p class="auth-hero-copy">
+            Sistem Point of Sale cepat untuk transaksi retail, UMKM, F&amp;B, dan distributor.
+            Mendukung scanner barcode USB/kamera, nota thermal 58mm/80mm/A4, laporan laba bersih HPP,
+            serta antrean transaksi offline PWA.
+          </p>
+          <ul class="auth-feature-list">
+            <li>Sesi terenkripsi &amp; kontrol hak akses Owner, Supervisor, dan Kasir</li>
+            <li>Pemisahan omzet, HPP, laba kotor, dan beban operasional akurat</li>
+            <li>Siap digunakan di PC Desktop, Tablet, maupun Smartphone Android</li>
+          </ul>
+        </div>
+
+        <div class="auth-card">
+          <div id="auth-tabs" class="auth-tabs hidden" role="tablist">
+            <button type="button" id="tab-btn-login" class="auth-tab active" data-auth-tab="login">
+              Masuk Akun
+            </button>
+            <button type="button" id="tab-btn-claim" class="auth-tab" data-auth-tab="claim">
+              Setup Awal Owner
+            </button>
+          </div>
+
+          <!-- LOGIN FORM -->
+          <form id="login-form" class="auth-form" autocomplete="on">
+            <h2 class="auth-form-title">Masuk ke Kasir</h2>
+            <p class="auth-form-sub">Gunakan email atau username staf yang terdaftar.</p>
+
+            <div id="login-error" class="alert alert-danger hidden" role="alert"></div>
+
+            <div class="field">
+              <label for="login-identifier">Email atau Username</label>
+              <input
+                id="login-identifier"
+                name="identifier"
+                type="text"
+                required
+                autocomplete="username"
+                placeholder="contoh: owner@kasirkita.id"
+              />
+            </div>
+
+            <div class="field">
+              <label for="login-password">Kata Sandi</label>
+              <div class="password-wrap">
+                <input
+                  id="login-password"
+                  name="password"
+                  type="password"
+                  required
+                  autocomplete="current-password"
+                  placeholder="Masukkan kata sandi"
+                />
+                <button
+                  type="button"
+                  class="btn-icon toggle-pass"
+                  data-toggle-password="login-password"
+                  aria-label="Tampilkan atau sembunyikan kata sandi"
+                >
+                  Lihat
+                </button>
+              </div>
+            </div>
+
+            <button type="submit" id="login-submit-btn" class="btn btn-primary btn-block btn-lg">
+              Masuk Sistem
+            </button>
+          </form>
+
+          <!-- INITIAL OWNER CLAIM FORM -->
+          <form id="claim-form" class="auth-form hidden" autocomplete="off">
+            <h2 class="auth-form-title">Aktivasi Akun Owner Pertama</h2>
+            <p class="auth-form-sub">
+              Belum ada Owner terdaftar. Buat akun administrator utama toko Anda sekarang.
+            </p>
+
+            <div id="claim-error" class="alert alert-danger hidden" role="alert"></div>
+
+            <div class="field">
+              <label for="claim-name">Nama Lengkap Owner</label>
+              <input id="claim-name" name="name" type="text" required minlength="2" placeholder="Nama Pemilik Usaha" />
+            </div>
+
+            <div class="field">
+              <label for="claim-email">Email Owner</label>
+              <input id="claim-email" name="email" type="email" required placeholder="owner@tokoanda.id" />
+            </div>
+
+            <div class="field">
+              <label for="claim-password">Kata Sandi (min. 6 karakter)</label>
+              <input id="claim-password" name="password" type="password" required minlength="6" placeholder="Minimal 6 karakter" />
+            </div>
+
+            <div class="field">
+              <label for="claim-passcode">Kode Aktivasi Owner</label>
+              <input id="claim-passcode" name="passcode" type="password" required autocomplete="one-time-code" placeholder="Diberikan administrator server" />
+            </div>
+
+            <button type="submit" id="claim-submit-btn" class="btn btn-primary btn-block btn-lg">
+              Buat Akun Owner &amp; Mulai
+            </button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- MAIN APPLICATION SHELL -->
+    <div id="app-shell" class="app-shell hidden">
+      <!-- DESKTOP SIDEBAR -->
+      <aside id="desktop-sidebar" class="sidebar no-print" aria-label="Navigasi Utama">
+        <div class="sidebar-header">
+          <img id="sidebar-logo" src="/icon.svg" alt="Logo Toko" class="sidebar-logo" />
+          <div class="sidebar-brand-info">
+            <div id="sidebar-app-name" class="sidebar-app-name">KasirKita POS</div>
+            <div id="sidebar-store-name" class="sidebar-store-name">Toko Nusantara</div>
+          </div>
+        </div>
+
+        <div id="sidebar-branch-box" class="branch-box">
+          <label for="branch-switcher" class="branch-label">Cabang Aktif</label>
+          <select id="branch-switcher" class="branch-select" aria-label="Pilih cabang aktif"></select>
+          <div id="branch-static-name" class="branch-static hidden"></div>
+        </div>
+
+        <nav id="sidebar-nav" class="sidebar-nav" aria-label="Menu Aplikasi"></nav>
+
+        <div class="sidebar-footer">
+          <div id="sidebar-sync-widget" class="sync-widget"></div>
+          <button type="button" id="sidebar-pwa-install" class="btn btn-outline btn-sm btn-block hidden">
+            Instal Aplikasi (PWA)
+          </button>
+          <div class="user-card">
+            <div class="user-avatar" id="sidebar-user-avatar">K</div>
+            <div class="user-meta">
+              <div id="sidebar-user-name" class="user-name">Pengguna</div>
+              <div id="sidebar-user-role" class="user-role">Kasir</div>
+            </div>
+            <button type="button" id="btn-logout-desktop" class="btn-icon danger" title="Keluar">
+              Keluar
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- MOBILE TOP HEADER -->
+      <header class="mobile-topbar no-print">
+        <div class="mobile-topbar-left">
+          <button type="button" id="btn-mobile-drawer" class="btn-icon" aria-label="Buka menu navigasi">
+            ☰
+          </button>
+          <img id="mobile-logo" src="/icon.svg" alt="Logo" class="mobile-logo" />
+          <div class="mobile-title-wrap">
+            <div id="mobile-store-name" class="mobile-store-name">Toko Nusantara</div>
+            <div id="mobile-branch-name" class="mobile-branch-name">Cabang Utama</div>
+          </div>
+        </div>
+        <div class="mobile-topbar-right">
+          <span id="mobile-net-badge" class="status-dot online" title="Status koneksi"></span>
+          <button type="button" id="btn-mobile-scan-quick" class="btn btn-primary btn-sm">
+            Scan
+          </button>
+        </div>
+      </header>
+
+      <!-- MOBILE DRAWER OVERLAY -->
+      <div id="mobile-drawer-backdrop" class="drawer-backdrop hidden no-print"></div>
+      <aside id="mobile-drawer" class="mobile-drawer hidden no-print" aria-label="Menu Lengkap">
+        <div class="drawer-header">
+          <div>
+            <div id="drawer-user-name" class="user-name">Pengguna</div>
+            <div id="drawer-user-role" class="user-role">Peran</div>
+          </div>
+          <button type="button" id="btn-close-drawer" class="btn-icon" aria-label="Tutup menu">✕</button>
+        </div>
+        <div id="drawer-branch-box" class="branch-box"></div>
+        <nav id="drawer-nav" class="sidebar-nav"></nav>
+        <div class="drawer-footer">
+          <button type="button" id="drawer-pwa-install" class="btn btn-outline btn-sm btn-block hidden">
+            Instal Aplikasi (PWA)
+          </button>
+          <button type="button" id="btn-logout-mobile" class="btn btn-danger-outline btn-sm btn-block">
+            Keluar dari Akun
+          </button>
+        </div>
+      </aside>
+
+      <!-- MAIN WORKSPACE -->
+      <main id="main-content" class="main-content">
+        <!-- OFFLINE / CONFLICT GLOBAL BANNER -->
+        <div id="offline-banner" class="offline-banner hidden no-print" role="status"></div>
+
+        <!-- VIEW: POS CASHIER -->
+        <section id="view-pos" class="view-section hidden" data-view="pos"></section>
+
+        <!-- VIEW: DASHBOARD -->
+        <section id="view-dashboard" class="view-section hidden" data-view="dashboard"></section>
+
+        <!-- VIEW: CATALOG & INVENTORY -->
+        <section id="view-catalog" class="view-section hidden" data-view="catalog"></section>
+
+        <!-- VIEW: FINANCE & ACCOUNTING -->
+        <section id="view-finance" class="view-section hidden" data-view="finance"></section>
+
+        <!-- VIEW: TRANSACTIONS HISTORY -->
+        <section id="view-transactions" class="view-section hidden" data-view="transactions"></section>
+
+        <!-- VIEW: USERS, BRANCHES, RBAC & AUDIT -->
+        <section id="view-users" class="view-section hidden" data-view="users"></section>
+
+        <!-- VIEW: SETTINGS & GUIDE -->
+        <section id="view-settings" class="view-section hidden" data-view="settings"></section>
+      </main>
+
+      <!-- MOBILE BOTTOM NAVIGATION -->
+      <nav id="mobile-bottom-nav" class="mobile-bottom-nav no-print" aria-label="Navigasi Cepat"></nav>
+    </div>
+
+    <!-- MODAL BACKDROP & REUSABLE ACCESSIBLE DIALOG -->
+    <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-backdrop" id="modal-backdrop"></div>
+      <div class="modal-dialog" id="modal-dialog">
+        <div class="modal-header no-print">
+          <h3 id="modal-title" class="modal-title">Dialog</h3>
+          <button type="button" id="modal-close-btn" class="btn-icon" aria-label="Tutup dialog">✕</button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- PRINTABLE SHEET PORTAL (THERMAL / A4 RECEIPT OR BARCODE LABELS) -->
+    <div id="print-sheet" class="print-only" aria-hidden="true"></div>
+
+    <!-- TOAST REGION -->
+    <div id="toast-container" class="toast-container no-print" role="status" aria-live="polite"></div>
+  </body>
+</html>

@@ -1,0 +1,77 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: kasirkita
+      POSTGRES_USER: kasirkita
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kasirkita-local}
+    volumes:
+      - kasirkita_pg:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kasirkita -d kasirkita"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  edge:
+    build:
+      context: .
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      SESSION_SECRET: ${SESSION_SECRET}
+      DATABASE_URL: postgresql://kasirkita:${POSTGRES_PASSWORD:-kasirkita-local}@postgres:5432/kasirkita
+      EDGE_BRANCH_ID: ${EDGE_BRANCH_ID:-1}
+      EDGE_BUSINESS_ID: ${EDGE_BUSINESS_ID:-1}
+      EDGE_NODE_ID: ${EDGE_NODE_ID:-}
+      CLOUD_SYNC_ENDPOINT: ${CLOUD_SYNC_ENDPOINT:-}
+      EDGE_SYNC_SECRET: ${EDGE_SYNC_SECRET:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+  sync-agent:
+    build:
+      context: .
+    command: ["npm", "run", "sync:edge"]
+    profiles: ["sync"]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://kasirkita:${POSTGRES_PASSWORD:-kasirkita-local}@postgres:5432/kasirkita
+      EDGE_BRANCH_ID: ${EDGE_BRANCH_ID:-1}
+      EDGE_BUSINESS_ID: ${EDGE_BUSINESS_ID:-1}
+      EDGE_NODE_ID: ${EDGE_NODE_ID:-}
+      CLOUD_SYNC_ENDPOINT: ${CLOUD_SYNC_ENDPOINT:-}
+      EDGE_SYNC_SECRET: ${EDGE_SYNC_SECRET:-}
+      SYNC_INTERVAL_MS: ${SYNC_INTERVAL_MS:-5000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  edge-pull-agent:
+    build:
+      context: .
+    command: ["npm", "run", "sync:edge-pull"]
+    profiles: ["sync"]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://kasirkita:${POSTGRES_PASSWORD:-kasirkita-local}@postgres:5432/kasirkita
+      EDGE_BRANCH_ID: ${EDGE_BRANCH_ID:-1}
+      EDGE_BUSINESS_ID: ${EDGE_BUSINESS_ID:-1}
+      EDGE_NODE_ID: ${EDGE_NODE_ID:-}
+      CLOUD_SYNC_ENDPOINT: ${CLOUD_SYNC_ENDPOINT:-}
+      EDGE_SYNC_SECRET: ${EDGE_SYNC_SECRET:-}
+      EDGE_PULL_INTERVAL_MS: ${EDGE_PULL_INTERVAL_MS:-5000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  kasirkita_pg:

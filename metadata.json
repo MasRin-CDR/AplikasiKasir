@@ -1,0 +1,6 @@
+{
+  "name": "KasirKita POS",
+  "description": "Sistem kasir digital (Point of Sale) lengkap untuk retail, UMKM, F&B, dan toko elektronik dengan katalog varian, scan barcode/QR, laporan keuangan HPP & laba bersih, nota thermal 58mm/80mm/A4, serta dukungan offline PWA.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
